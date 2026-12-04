@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { Cause, Deferred, Effect, Exit, Fiber, Schema } from "effect"
 import { eq } from "drizzle-orm"
-import { LLMEvent } from "@opencode/ai/effect"
+import { LLMEvent } from "@opencode/ai"
 import { Money } from "@opencode/schema/money"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -14,7 +14,6 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { Session } from "@opencode/core/session"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
-import { SessionHistory } from "@opencode/core/session/history"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { Model } from "@opencode/core/model"
@@ -22,7 +21,6 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Snapshot } from "@opencode/core/snapshot"
 import { createLLMEventPublisher } from "@opencode/core/session/runner/publish-llm-event"
-import { SessionUsage } from "@opencode/core/session/usage"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { it, testEffect } from "./lib/effect"
 import { TestClock } from "effect/testing"
@@ -210,10 +208,11 @@ testEffect(
       .all()
     expect(events.filter((event) => event.type === "session.tool.success.2")).toHaveLength(1)
     expect(events.some((event) => event.type === "session.tool.failed.2")).toBe(false)
-    const [message] = yield* SessionHistory.withParts(
-      database.db,
-      yield* database.db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, assistantMessageID)).all(),
-    )
+    const message = yield* database.db
+      .select()
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.id, assistantMessageID))
+      .get()
     expect(message?.data).toMatchObject({
       content: [{ type: "tool", id: call.id, executed: true, state: { status: "completed" } }],
     })
@@ -399,7 +398,7 @@ it.effect("publishes batched deltas before the next block starts", () =>
     const types = () =>
       published
         .map((event) => event.type)
-        .filter((type) => type !== "session.step.started.1" && type !== "session.step.first-token.1")
+        .filter((type) => type !== "session.step.started.1" && type !== "session.step.streamed")
     yield* Effect.forEach(
       [
         LLMEvent.reasoningStart({ id: "reasoning" }),
@@ -418,8 +417,6 @@ it.effect("publishes batched deltas before the next block starts", () =>
       "session.text.delta",
       "session.tool.input.started.1",
     ])
-    // The first generated token is recorded once, before any of the blocks it belongs to.
-    expect(published.filter((event) => event.type === "session.step.first-token.1")).toHaveLength(1)
 
     // Blocks stay open: later chunks still batch, and nothing is published twice.
     yield* publisher.publish(LLMEvent.textDelta({ id: "text", text: " more" }))
@@ -641,13 +638,13 @@ test("content-filter finish retains failure evidence until step closeout", async
     native: {
       stopDetails: { type: "refusal", category: "safety", explanation: "Blocked" },
     },
-    usage: { nonCachedInputTokens: 8, outputTokens: 3, reasoningTokens: 1 },
+    tokens: { input: 8, output: 2, reasoning: 1 },
   })
   if (!settlement) throw new Error("Expected content-filter settlement")
   await Effect.runPromise(
     publisher.publishStepFailure({
       cost: Money.USD.make(1.25),
-      tokens: SessionUsage.tokens(settlement.usage),
+      tokens: settlement.tokens,
       snapshot: Snapshot.ID.make("tree-end"),
       files: [RelativePath.make("src/changed.ts")],
     }),

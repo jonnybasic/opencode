@@ -1,4 +1,3 @@
-import type { ComponentProps } from "solid-js"
 import { Wordmark } from "./wordmark"
 
 export default {
@@ -6,14 +5,12 @@ export default {
   id: "ui-wordmark",
   component: Wordmark,
   tags: ["autodocs"],
-  args: { fade: true, muted: true, outline: false },
-  render: (args: ComponentProps<typeof Wordmark>) => (
+}
+
+export const Basic = {
+  render: () => (
     <div style={{ width: "360px", color: "var(--text-base)" }}>
-      <Wordmark {...args} />
+      <Wordmark />
     </div>
   ),
 }
-
-export const Basic = {}
-
-export const Outline = { args: { outline: true, muted: false, fade: false } }

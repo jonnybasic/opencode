@@ -3,19 +3,26 @@ import { useGlobal } from "@/runtime/server/runtime"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection, useServers } from "@/runtime/server/registry"
 import { useTabs } from "@/shell/tabs/tabs"
-import { selectServerHealthRank, type ServerHealth } from "@/runtime/server/health-machine"
+import { type ServerHealth } from "@/runtime/server/health"
 import { showToast } from "@/shell/notifications/toast"
-import { usePluginServers } from "@/runtime/plugin/servers"
+import { useExtensionServers } from "@/runtime/extension/servers"
 
 export function sortServerConnections(input: {
   servers: ServerConnection.Any[]
   health: Record<string, ServerHealth | undefined>
 }) {
   const order = new Map(input.servers.map((item, index) => [item, index] as const))
-  const rank = (conn: ServerConnection.Any) => selectServerHealthRank(input.health[ServerConnection.key(conn)])
+
+  const rank = (value?: ServerHealth) => {
+    if (value?.healthy === true) return 0
+
+    if (value?.healthy === false) return 2
+
+    return 1
+  }
 
   return input.servers.slice().sort((a, b) => {
-    const health = rank(a) - rank(b)
+    const health = rank(input.health[ServerConnection.key(a)]) - rank(input.health[ServerConnection.key(b)])
 
     if (health !== 0) return health
 
@@ -25,13 +32,13 @@ export function sortServerConnections(input: {
 
 export function useServerActionsController() {
   const server = useServers()
-  const plugins = usePluginServers()
+  const extensions = useExtensionServers()
   const tabs = useTabs()
   const language = useLanguage()
 
   const remove = async (key: ServerConnection.Key) => {
     try {
-      await plugins.entry(key)?.entry.remove?.()
+      await extensions.entry(key)?.entry.remove?.()
       tabs.removeServer(key)
       server.remove(key)
     } catch (err) {

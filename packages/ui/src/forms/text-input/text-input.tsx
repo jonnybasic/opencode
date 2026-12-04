@@ -6,8 +6,6 @@ import "./text-input.css"
 export interface TextInputProps extends Omit<ComponentProps<"input">, "type"> {
   /** Icon or adornment shown before the field value. */
   leadingIcon?: JSX.Element
-  /** Actions after the field value, such as icon buttons. */
-  trailing?: JSX.Element
   /** Show the trailing copy action. */
   showCopyButton?: boolean
   /** Show the trailing clear action. */
@@ -24,10 +22,8 @@ export interface TextInputProps extends Omit<ComponentProps<"input">, "type"> {
   numeric?: boolean
   /** Error styling for the field and value text. */
   invalid?: boolean
-  /** `small` is 24px tall; `base` is 28px tall; `large` is 32px tall. */
-  appearance?: "small" | "base" | "large"
-  /** Background surface; invisible gains a fill on hover. */
-  surface?: "base" | "layer-1" | "invisible"
+  /** `base` is 28px tall; `large` is 32px tall. */
+  appearance?: "base" | "large"
   type?: ComponentProps<"input">["type"]
 }
 
@@ -38,7 +34,6 @@ export function TextInput(props: TextInputProps) {
     "class",
     "classList",
     "leadingIcon",
-    "trailing",
     "showCopyButton",
     "showClearButton",
     "clearIcon",
@@ -49,7 +44,6 @@ export function TextInput(props: TextInputProps) {
     "numeric",
     "invalid",
     "appearance",
-    "surface",
     "disabled",
   ])
 
@@ -60,7 +54,6 @@ export function TextInput(props: TextInputProps) {
       data-invalid={local.invalid ? "" : undefined}
       data-numeric={local.numeric ? "" : undefined}
       data-appearance={local.appearance ?? "base"}
-      data-surface={local.surface ?? "base"}
       data-leading-icon={local.leadingIcon ? "" : undefined}
       classList={{
         ...local.classList,
@@ -104,11 +97,8 @@ export function TextInput(props: TextInputProps) {
             local.onCopyClick?.(event)
           }}
         >
-          <Icon name={local.showClearButton ? (local.clearIcon ?? "close") : "copy"} />
+          <Icon name={local.showClearButton ? (local.clearIcon ?? "xmark-small") : "copy"} />
         </button>
-      </Show>
-      <Show when={local.trailing}>
-        <div data-slot="text-input-v2-trailing">{local.trailing}</div>
       </Show>
     </div>
   )

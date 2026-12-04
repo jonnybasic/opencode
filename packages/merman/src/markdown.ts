@@ -261,7 +261,7 @@ function prepareDiagram(
 export function createMermaidMarkdownRenderer(
   ctx: RenderContext,
   input: MermaidMarkdownRendererOptions | (() => MermaidMarkdownRendererOptions) = {},
-): NonNullable<MarkdownOptions["renderBlock"]> {
+): NonNullable<MarkdownOptions["renderNode"]> {
   return createMarkdownCodeBlockRenderer({ mermaid: createMermaidCodeBlockRenderer(ctx, input) })!
 }
 

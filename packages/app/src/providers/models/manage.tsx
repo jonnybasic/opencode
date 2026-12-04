@@ -1,6 +1,5 @@
 import { Button } from "@opencode/ui/button"
 import { Dialog, DialogBody, DialogHeader, DialogTitleGroup } from "@opencode/ui/dialog"
-import { Icon } from "@opencode/ui/icon"
 import { Switch } from "@opencode/ui/switch"
 import { TextInput } from "@opencode/ui/text-input"
 import { useFilteredList } from "@opencode/ui/hooks"
@@ -12,10 +11,10 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { DialogConnectProvider } from "@/providers/connect/dialog"
 import { decode64 } from "@/runtime/persistence/base64"
+import { SettingsList } from "@/settings/list"
+import { SettingsRow } from "@/settings/row"
 import { consoleModelGroup, ProviderModelSections } from "@/providers/models/provider-group"
 import "@/settings/settings.css"
-import "@/shell/search-list.css"
-import "./manage.css"
 
 type ModelItem = ReturnType<ReturnType<typeof useLocal>["model"]["list"]>[number]
 
@@ -31,6 +30,9 @@ export const DialogManageModels: Component = () => {
   }
 
   const providerList = (providerID: string) => local.model.list().filter((x) => x.provider.id === providerID)
+
+  const providerVisible = (providerID: string) =>
+    providerList(providerID).every((x) => local.model.visible({ modelID: x.id, providerID: x.provider.id }))
 
   const setProviderVisibility = (providerID: string, checked: boolean) => {
     providerList(providerID).forEach((x) => {
@@ -69,53 +71,47 @@ export const DialogManageModels: Component = () => {
   const expanded = (key: string) => searching() || !store.collapsed[key]
 
   function ModelRows(props: { items: ModelItem[] }) {
-    const visible = (item: ModelItem) => local.model.visible({ modelID: item.id, providerID: item.provider.id })
-
     return (
-      <div class="manage-models-rows">
+      <SettingsList variant="catalog">
         <For each={props.items}>
           {(item) => (
-            <div
-              class="search-list-row"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => setModelVisibility(item, !visible(item))}
-            >
-              <div class="search-list-row-text">
-                <span class="search-list-title">{item.name}</span>
-              </div>
-              <div class="search-list-trailing" onClick={(event) => event.stopPropagation()}>
-                <Switch checked={visible(item)} onChange={(checked) => setModelVisibility(item, checked)} hideLabel>
+            <SettingsRow title={item.name} description="">
+              <div>
+                <Switch
+                  checked={local.model.visible({ modelID: item.id, providerID: item.provider.id })}
+                  onChange={(checked) => setModelVisibility(item, checked)}
+                  hideLabel
+                >
                   {item.name}
                 </Switch>
               </div>
-            </div>
+            </SettingsRow>
           )}
         </For>
-      </div>
+      </SettingsList>
     )
   }
 
   return (
-    <Dialog size="large" variant="settings" class="settings-manage-models-dialog search-dialog">
+    <Dialog size="large" variant="settings" class="settings-manage-models-dialog">
       <DialogHeader hideClose={true} closeLabel={language.t("common.close")}>
         <DialogTitleGroup
           title={language.t("dialog.model.manage")}
           description={language.t("dialog.model.manage.description")}
         />
-        <Button variant="neutral" size="small" icon="plus" class="-me-0.5" onClick={handleConnectProvider}>
+        <Button variant="neutral" icon="plus" onClick={handleConnectProvider}>
           {language.t("command.provider.connect")}
         </Button>
       </DialogHeader>
       <DialogBody class="flex min-h-0 flex-1 flex-col">
-        <div class="manage-models-search search-dialog-search">
+        <div class="px-4 pt-px pb-3">
           <TextInput
             type="search"
             appearance="base"
-            class="!h-8 !w-full self-stretch"
-            leadingIcon={<Icon name="magnifying-glass" />}
+            class="!w-full self-stretch"
             value={list.filter()}
             onInput={(event) => list.onInput(event.currentTarget.value)}
-            placeholder={language.t("common.search.placeholder")}
+            placeholder={language.t("dialog.model.search.placeholder")}
             spellcheck={false}
             autocorrect="off"
             autocomplete="off"
@@ -123,13 +119,13 @@ export const DialogManageModels: Component = () => {
             autofocus
             aria-label={language.t("dialog.model.search.placeholder")}
             showClearButton={!!list.filter()}
-            clearIcon="close"
+            clearIcon="circle-xmark"
             clearLabel={language.t("common.clear")}
             onClearClick={() => list.clear()}
           />
         </div>
         <div data-slot="manage-models-scroll" class="relative min-h-0 flex-1">
-          <div class="settings-panel settings-models">
+          <div class="settings-panel settings-models h-full px-4 pt-1 pb-4">
             <Show
               when={!list.grouped.loading}
               fallback={
@@ -157,7 +153,16 @@ export const DialogManageModels: Component = () => {
                   disabled={searching()}
                   onExpandedChange={(key, value) => setStore("collapsed", key, !value)}
                   onSetVisibility={setProviderVisibility}
-                  cards
+                  action={(group) => (
+                    <Switch
+                      class="me-6"
+                      checked={providerVisible(group.category)}
+                      onChange={(checked) => setProviderVisibility(group.category, checked)}
+                      hideLabel
+                    >
+                      {group.items[0].provider.name}
+                    </Switch>
+                  )}
                   rows={(items) => <ModelRows items={items} />}
                 />
               </Show>

@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect, Schema } from "effect"
-import { ai, Message, ToolDefinition } from "../../src/effect.js"
+import { LLM, LLMRequest, Message, ToolDefinition } from "../../src/index.js"
 import { LLMClient, Route } from "../../src/route/client.js"
 import { Auth } from "../../src/route/auth.js"
 import { Endpoint } from "../../src/route/endpoint.js"
@@ -32,10 +32,7 @@ testEffect(
       if (new URL(request.url).pathname.endsWith("/compact")) {
         expect(JSON.parse(text)).toEqual({
           model: "overlaid",
-          input: [
-            { type: "message", role: "developer", content: "system instructions" },
-            { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] },
-          ],
+          input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }],
           instructions: "request instructions",
           previous_response_id: "resp_previous",
         })
@@ -64,18 +61,18 @@ testEffect(
         headers.push(String(request.model.id))
         return { "x-deployment": "fixture", "x-override": "route" }
       },
-      options: {
+      defaults: {
         headers: { "x-default": "configured", "x-override": "configured" },
         providerOptions: { store: false },
         http: { body: { instructions: "default instructions" } },
       },
     })
-    const request = ai.request({
+    const request = LLM.request({
       model: route.model({ id: "fixture" }),
       prompt: "hello",
       system: "system instructions",
-      headers: { "x-override": "request" },
       http: {
+        headers: { "x-override": "request" },
         query: { trace: "request" },
         body: {
           model: "overlaid",
@@ -86,14 +83,14 @@ testEffect(
         },
       },
     })
-    const options: Parameters<typeof ai.compact>[1] = {
+    const options: Parameters<typeof LLMClient.compact>[1] = {
       http: (request, next) => {
         middleware.push(new URL(request.url).pathname)
         return next(request)
       },
     }
     yield* LLMClient.generate(request, options)
-    yield* ai.compact(request, options)
+    yield* LLMClient.compact(request, options)
     expect(headers).toEqual(["fixture", "fixture"])
     expect(middleware).toEqual(["/fixture/responses", "/fixture/responses/compact"])
   }),
@@ -115,7 +112,8 @@ for (const model of [
         expect(new URL(request.url).pathname).toEndWith("/responses/compact")
         expect(JSON.parse(text)).toEqual({
           model: "fixture",
-          input: [{ type: "message", role: "developer", content: "Keep the context" }, item],
+          input: [item],
+          instructions: "Keep the context",
           include: ["reasoning.encrypted_content"],
         })
         return respond(JSON.stringify({ object: "response.compaction", output: [checkpoint] }))
@@ -123,7 +121,7 @@ for (const model of [
     ),
   ).effect(`${model.provider} validates tools but ignores unrelated unsupported generation settings`, () =>
     Effect.gen(function* () {
-      const request = ai.request({
+      const request = LLM.request({
         model,
         system: "Keep the context",
         messages: [
@@ -139,8 +137,7 @@ for (const model of [
       })
       for (const [candidate, tag] of [
         [
-          {
-            ...request,
+          LLMRequest.update(request, {
             tools: [
               ToolDefinition.make({
                 name: "unsupported",
@@ -149,22 +146,22 @@ for (const model of [
                 native: { unsupported: {} },
               }),
             ],
-          },
+          }),
           "InvalidRequest",
         ],
         [
-          { ...request, providerOptions: { contextManagement: "invalid-generation-option" } },
+          LLMRequest.update(request, { providerOptions: { contextManagement: "invalid-generation-option" } }),
           model.provider === "xai" ? "UnsupportedOperation" : "InvalidRequest",
         ],
       ] as const) {
         const error = yield* LLMClient.generate(candidate).pipe(Effect.flip)
         expect(error.reason._tag).toBe(tag)
         if (candidate.tools.length > 0) {
-          const compactError = yield* ai.compact(candidate).pipe(Effect.flip)
+          const compactError = yield* LLMClient.compact(candidate).pipe(Effect.flip)
           expect(compactError.reason._tag).toBe("InvalidRequest")
           continue
         }
-        const response = yield* ai.compact(candidate)
+        const response = yield* LLMClient.compact(candidate)
         expect(response.replacement[0]?.content[0]?.type).toBe("compaction")
       }
     }),
@@ -201,7 +198,7 @@ const retainedItems = [
     content: [
       { type: "input_image", image_url: "https://example.com/image.png" },
       { type: "input_file", filename: "report.pdf", file_data: "data:application/pdf;base64,cGRm", detail: "high" },
-      { type: "input_file", file_url: "https://example.com/report.pdf", detail: "low" },
+      { type: "input_file", filename: "other.pdf", file_url: "https://example.com/report.pdf", detail: "low" },
     ],
   },
   checkpoint,
@@ -234,11 +231,11 @@ for (const model of [
     ),
   ).effect(`${model.route.id} retains messages, reasoning, and media through typed conversation parts`, () =>
     Effect.gen(function* () {
-      const request = ai.request({
+      const request = LLM.request({
         model,
         prompt: "hello",
       })
-      const compacted = yield* ai.compact(request)
+      const compacted = yield* LLMClient.compact(request)
       expect(compacted.replacement.map((message) => message.role)).toEqual([
         "user",
         "assistant",
@@ -255,7 +252,7 @@ for (const model of [
       expect(compacted.replacement[4]?.content.map((part) => part.type)).toEqual(["media", "media", "media"])
       const codec = Schema.fromJsonString(Schema.Array(Message))
       const messages = Schema.decodeSync(codec)(Schema.encodeSync(codec)(compacted.replacement))
-      yield* LLMClient.generate({ ...request, messages })
+      yield* LLMClient.generate(LLMRequest.update(request, { messages }))
     }),
   )
 }
@@ -283,8 +280,8 @@ for (const overlay of [undefined, { service_tier: "priority", prompt_cache_key: 
       }),
     ),
   ).effect(`compact preserves supported request controls${overlay ? " with HTTP overrides" : ""}`, () =>
-    ai.compact(
-      ai.request({
+    LLMClient.compact(
+      LLM.request({
         model: OpenAI.configure({ apiKey: "test" }).responses("fixture"),
         prompt: "hello",
         promptCacheKey: "affinity",
@@ -295,7 +292,7 @@ for (const overlay of [undefined, { service_tier: "priority", prompt_cache_key: 
           include: ["reasoning.encrypted_content"],
           parallelToolCalls: false,
         },
-        maxTokens: 100,
+        generation: { maxTokens: 100 },
         tools: [{ name: "lookup", description: "Lookup", inputSchema: {} }],
         http: {
           body: {
@@ -348,11 +345,9 @@ for (const item of [
     `rejects unsupported compact output: ${JSON.stringify(item)}`,
     () =>
       Effect.gen(function* () {
-        const error = yield* ai
-          .compact(
-            ai.request({ model: OpenAI.configure({ apiKey: "test" }).responses("gpt-5.3-codex"), prompt: "hello" }),
-          )
-          .pipe(Effect.flip)
+        const error = yield* LLMClient.compact(
+          LLM.request({ model: OpenAI.configure({ apiKey: "test" }).responses("gpt-5.3-codex"), prompt: "hello" }),
+        ).pipe(Effect.flip)
         expect(error.reason._tag).toBe("InvalidProviderOutput")
         expect(error.reason.body).toContain(JSON.stringify(item))
         expect(error.reason.http?.status).toBe(200)
@@ -386,24 +381,24 @@ for (const model of [
     ),
   ).effect(`${model.provider} preserves retained image detail through serialization and replay`, () =>
     Effect.gen(function* () {
-      const request = ai.request({ model, prompt: "hello" })
-      const compacted = yield* ai.compact(request)
+      const request = LLM.request({ model, prompt: "hello" })
+      const compacted = yield* LLMClient.compact(request)
       const codec = Schema.fromJsonString(Schema.Array(Message))
       const messages = Schema.decodeSync(codec)(Schema.encodeSync(codec)(compacted.replacement))
-      yield* LLMClient.generate({ ...request, messages })
+      yield* LLMClient.generate(LLMRequest.update(request, { messages }))
     }),
   )
 }
 
 testEffect(fixedResponse("must not execute")).effect("xAI rejects automatic compaction options", () =>
   Effect.gen(function* () {
-    const request = {
-      ...ai.request({ model: XAI.configure({ apiKey: "test" }).responses("grok-4.6"), prompt: "hello" }),
-      providerOptions: { contextManagement: [{ type: "compaction" }] },
-    }
+    const request = LLMRequest.update(
+      LLM.request({ model: XAI.configure({ apiKey: "test" }).responses("grok-4.6"), prompt: "hello" }),
+      { providerOptions: { contextManagement: [{ type: "compaction" }] } },
+    )
     const error = yield* LLMClient.generate(request).pipe(Effect.flip)
     expect(error.reason._tag).toBe("UnsupportedOperation")
-    expect(error.message).toContain("ai.compact")
+    expect(error.message).toContain("LLMClient.compact")
     if (error.reason._tag === "UnsupportedOperation") expect(error.reason.operation).toBe("in-band-compaction")
   }),
 )
@@ -424,21 +419,15 @@ for (const model of [
         if (new URL(request.url).pathname.endsWith("/responses/compact")) {
           expect(body).toEqual({
             model: model.id,
-            input: [
-              { type: "message", role: "developer", content: "system" },
-              { type: "message", role: "user", content: [{ type: "input_text", text: "original" }] },
-            ],
+            input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "original" }] }],
+            instructions: "system",
             include: ["reasoning.encrypted_content"],
             ...(model.id === "gpt-5.3-codex" ? { reasoning: { effort: "medium", summary: "auto" } } : {}),
           })
           return respond(
             JSON.stringify({
               object: "response.compaction",
-              // `/compact` echoes the leading developer message; the replay leads with its own instead.
-              output: [
-                { type: "message", role: "developer", content: [{ type: "input_text", text: "system" }] },
-                ...output,
-              ],
+              output,
               usage: { input_tokens: 1000, output_tokens: 10, total_tokens: 1010 },
             }),
             { headers: { "content-type": "application/json" } },
@@ -446,7 +435,6 @@ for (const model of [
         }
         expect(new URL(request.url).pathname.endsWith("/responses")).toBe(true)
         expect(body.input).toEqual([
-          { type: "message", role: "developer", content: "system" },
           ...output,
           { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
         ])
@@ -457,8 +445,8 @@ for (const model of [
     ),
   ).effect(`${model.provider} explicitly compacts and replays the entire canonical window`, () =>
     Effect.gen(function* () {
-      const request = ai.request({ model, prompt: "original", system: "system", http: { body: { store: false } } })
-      const compacted = yield* ai.compact(request)
+      const request = LLM.request({ model, prompt: "original", system: "system", http: { body: { store: false } } })
+      const compacted = yield* LLMClient.compact(request)
       expect(compacted.usage?.totalTokens).toBe(1010)
       expect(compacted.replacement.map((message) => message.role)).toEqual(["user", "assistant"])
       expect(compacted.replacement[0]?.content).toEqual([{ type: "text", text: "retained" }])
@@ -467,7 +455,7 @@ for (const model of [
       ])
       const codec = Schema.fromJsonString(Schema.Array(Message))
       const messages = Schema.decodeSync(codec)(Schema.encodeSync(codec)(compacted.replacement))
-      yield* LLMClient.generate({ ...request, messages: [...messages, Message.user("continue")] })
+      yield* LLMClient.generate(LLMRequest.update(request, { messages: [...messages, Message.user("continue")] }))
     }),
   )
 }
@@ -481,7 +469,7 @@ for (const model of [
     () =>
       Effect.gen(function* () {
         // @ts-expect-error Untyped callers must still receive the runtime capability error.
-        const error = yield* ai.compact(ai.request({ model, prompt: "hello" })).pipe(Effect.flip)
+        const error = yield* LLMClient.compact(LLM.request({ model, prompt: "hello" })).pipe(Effect.flip)
         expect(error.reason._tag).toBe("UnsupportedOperation")
         expect(error.message).toContain("does not support explicit compaction")
         if (error.reason._tag === "UnsupportedOperation") expect(error.reason.operation).toBe("compact")
@@ -493,9 +481,9 @@ testEffect(
   fixedResponse(JSON.stringify({ object: "response.compaction", output: [retained], debug: "original payload" })),
 ).effect("invalid explicit compaction preserves the original response and HTTP context", () =>
   Effect.gen(function* () {
-    const error = yield* ai
-      .compact(ai.request({ model: OpenAI.configure({ apiKey: "test" }).responses("gpt-5.3-codex"), prompt: "hello" }))
-      .pipe(Effect.flip)
+    const error = yield* LLMClient.compact(
+      LLM.request({ model: OpenAI.configure({ apiKey: "test" }).responses("gpt-5.3-codex"), prompt: "hello" }),
+    ).pipe(Effect.flip)
     expect(error.reason._tag).toBe("InvalidProviderOutput")
     expect(error.reason.body).toContain("original payload")
     expect(error.reason.http?.status).toBe(200)

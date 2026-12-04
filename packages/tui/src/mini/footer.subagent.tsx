@@ -5,7 +5,7 @@ import "../component/spinner-renderable"
 import { Show, createMemo, createSignal, indexArray } from "solid-js"
 import { SPINNER_FRAMES } from "../component/spinner-frames"
 import { RunEntryContent, separatorRows } from "./scrollback.writer"
-import type { FooterSubagentDetail, FooterSubagentTab, ScrollbackOptions } from "./types"
+import type { FooterSubagentDetail, FooterSubagentTab } from "./types"
 import type { RunFooterTheme, RunTheme } from "./theme"
 import { stringWidth } from "../util/string-width"
 import { footerMenuText } from "./footer.menu"
@@ -58,7 +58,6 @@ export function RunFooterSubagentBody(props: {
   interrupt?: () => string | undefined
   shellOutput?: () => boolean
   mono?: boolean
-  markdown?: ScrollbackOptions["markdown"]
 }) {
   const dims = useTerminalDimensions()
   const [size, setSize] = createSignal(dims())
@@ -97,7 +96,7 @@ export function RunFooterSubagentBody(props: {
       <RunEntryContent
         commit={commit()}
         theme={theme()}
-        opts={{ shellOutput: props.shellOutput?.() ?? true, mono: props.mono, markdown: props.markdown }}
+        opts={{ shellOutput: props.shellOutput?.() ?? true, mono: props.mono }}
       />
     </box>
   ))

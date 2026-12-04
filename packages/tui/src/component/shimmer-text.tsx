@@ -21,8 +21,7 @@ class ShimmerTextRenderable extends MaskedTextRenderable {
     this.matrix[11] = this._shimmer.b
     this.matrix[15] = 1
     if (options.shimmer) this.shimmer = options.shimmer
-    // The app's frame rate; ticks on the shared clock only while drawn.
-    this.animationFps = 60
+    this.live = true
   }
 
   set shimmer(value: RGBA) {
@@ -34,13 +33,9 @@ class ShimmerTextRenderable extends MaskedTextRenderable {
     this.requestRender()
   }
 
-  protected override onAnimationTick(deltaTime: number) {
-    this.elapsed = (this.elapsed + deltaTime) % DURATION
-    this.requestRender()
-  }
-
-  protected override renderSelf(buffer: OptimizedBuffer) {
+  protected override renderSelf(buffer: OptimizedBuffer, deltaTime = 0) {
     if (!this.visible || this.isDestroyed || !Number.isFinite(this.width) || this.width <= 0 || this.height <= 0) return
+    this.elapsed = (this.elapsed + deltaTime) % DURATION
     this.renderMasked(buffer, 0, (end) => {
       const front = -4 + coast(this.elapsed / DURATION) * (end + 22)
       return (column) => intensityAt(column, front, 4, 18)

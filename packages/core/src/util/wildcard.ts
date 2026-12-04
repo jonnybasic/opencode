@@ -1,7 +1,6 @@
 export * as Wildcard from "./wildcard.js"
 
-/** Windows always matches without case; `ignoreCase` extends that to other callers, such as file rules on macOS. */
-export function match(input: string, pattern: string, ignoreCase = false) {
+export function match(input: string, pattern: string) {
   const normalized = input.replaceAll("\\", "/")
   let escaped = pattern
     .replaceAll("\\", "/")
@@ -11,5 +10,5 @@ export function match(input: string, pattern: string, ignoreCase = false) {
 
   if (escaped.endsWith(" .*")) escaped = escaped.slice(0, -3) + "( .*)?"
 
-  return new RegExp("^" + escaped + "$", process.platform === "win32" || ignoreCase ? "si" : "s").test(normalized)
+  return new RegExp("^" + escaped + "$", process.platform === "win32" ? "si" : "s").test(normalized)
 }

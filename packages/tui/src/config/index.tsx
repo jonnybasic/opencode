@@ -3,9 +3,9 @@ export * as Config from "."
 import { createBindingLookup } from "@opentui/keymap/extras"
 import { Vcs } from "@opencode/schema/vcs"
 import { Schema } from "effect"
-import { createContext, createMemo, onCleanup, type JSX, useContext } from "solid-js"
+import { createContext, onCleanup, type JSX, useContext } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
-import { safeWatch } from "../util/watch"
+import { watch } from "fs"
 import path from "path"
 import { TuiKeybind } from "./keybind"
 
@@ -155,9 +155,6 @@ export const Info = Schema.Struct({
         description: "Session sidebar visibility; 'auto' shows it when space permits",
       }),
       scrollbar: Schema.optional(Schema.Boolean).annotate({ description: "Show the session transcript scrollbar" }),
-      submit_scroll: Schema.optional(Schema.Literals(["bottom", "keep"])).annotate({
-        description: "Jump to the latest message when sending a prompt, or keep the current transcript position",
-      }),
       thinking: Schema.optional(Schema.Literals(["show", "hide"])).annotate({
         description: "Show or hide model reasoning by default",
       }),
@@ -172,7 +169,7 @@ export const Info = Schema.Struct({
         description: "Show user attachment and tool-result images in the session transcript",
       }),
       tps: Schema.optional(Schema.Boolean).annotate({
-        description: "Show output tokens per second while the model streams",
+        description: "Show average tokens per second",
       }),
       markdown: Schema.optional(Schema.Literals(["source", "rendered"])).annotate({
         description: "Show Markdown syntax markers or conceal them in rendered transcript content",
@@ -270,7 +267,7 @@ export type Resolved = Omit<Info, "attention" | "cursor" | "keybinds" | "leader"
   keybinds: TuiKeybind.BindingLookupView
   leader: { timeout: number }
   mouse: boolean
-  cursor: {
+  cursor?: {
     style: "block" | "underline" | "line" | "default"
     blinking: boolean
   }
@@ -318,10 +315,12 @@ export function resolve(
     }),
     leader: { timeout: input.leader?.timeout ?? 2000 },
     mouse: input.mouse ?? true,
-    cursor: {
-      style: input.cursor?.style ?? "block",
-      blinking: input.cursor?.blinking ?? true,
-    },
+    cursor: input.cursor
+      ? {
+          style: input.cursor.style ?? "block",
+          blinking: input.cursor.blinking ?? true,
+        }
+      : undefined,
     session: {
       ...input.session,
       new_location: input.session?.new_location ?? "launch",
@@ -362,7 +361,7 @@ export function ConfigProvider(props: {
   }
   let reload = Promise.resolve()
   const watcher = host?.path
-    ? safeWatch(path.dirname(host.path), () => {
+    ? watch(path.dirname(host.path), () => {
         reload = reload
           .then(() => host.get())
           .then(apply)
@@ -381,23 +380,8 @@ export function useConfig() {
   return value
 }
 
-/**
- * The configured textarea cursor, replaced only when the cursor config changes. A fresh object on every render effect
- * would restyle the textarea whenever an unrelated prop changes, discarding a style a plugin set on it.
- */
-export function useCursorStyle() {
-  const config = useConfig()
-  return createMemo(() => ({ style: config.data.cursor.style, blinking: config.data.cursor.blinking }))
-}
-
-/** Reactive accessor for the temporary "new-designs" experiment. On unless the config turns it off. */
+/** Reactive accessor for the temporary "new-designs" experiment. */
 export function useNewDesigns() {
   const config = useConfig()
-  return () => config.data.experimental?.["new-designs"] !== false
-}
-
-/** Reactive accessor for the temporary "client-mcp" experiment. */
-export function useClientMcpExperiment() {
-  const config = useConfig()
-  return () => config.data.experimental?.["client-mcp"] === true
+  return () => config.data.experimental?.["new-designs"] === true
 }

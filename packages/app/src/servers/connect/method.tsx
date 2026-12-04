@@ -7,8 +7,6 @@ export type ConnectMethod = "link" | "password"
 export function ConnectMethodSwitch(props: {
   method: ConnectMethod
   disabled?: boolean
-  align?: "start" | "center"
-  class?: string
   onChange: (method: ConnectMethod) => void
 }) {
   const language = useLanguage()
@@ -17,8 +15,7 @@ export function ConnectMethodSwitch(props: {
   return (
     <div
       data-component="server-connect-method"
-      class={`flex min-h-7 flex-wrap items-center gap-1 text-[13px] ${props.class ?? ""}`}
-      classList={{ "justify-center": props.align !== "start", "justify-start": props.align === "start" }}
+      class="flex min-h-7 flex-wrap items-center justify-center gap-1 text-[13px]"
     >
       <span class="text-v2-text-text-faint">
         {language.t(props.method === "link" ? "server.connect.password.prompt" : "server.connect.link.prompt")}

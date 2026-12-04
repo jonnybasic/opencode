@@ -9,7 +9,6 @@ import {
   onMount,
   Show,
   splitProps,
-  untrack,
   useContext,
   type Accessor,
   type ComponentProps,
@@ -17,13 +16,6 @@ import {
   type ParentProps,
 } from "solid-js"
 import "./segmented-control.css"
-import { prefersReducedMotion } from "../../motion"
-import {
-  HIDDEN_INDICATOR,
-  selectIndicatorReady,
-  transitionSegmentedIndicator,
-  type SegmentedIndicatorEvent,
-} from "./machine"
 
 type OnChange = (value: string | null) => void
 
@@ -111,9 +103,12 @@ export function SegmentedControl(props: SegmentedControlProps) {
   ])
 
   const [internal, setInternal] = createSignal<string | null>(local.defaultValue ?? null)
-  const [indicator, setIndicator] = createSignal(HIDDEN_INDICATOR)
+  const [layoutVersion, setLayoutVersion] = createSignal(0)
+  const [ready, setReady] = createSignal(false)
 
   const selected = createMemo(() => (isControlled() ? (local.value ?? null) : internal()))
+
+  const reducedMotion = () => globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true
 
   const x = useMotionValue(0)
   const width = useMotionValue(0)
@@ -121,62 +116,68 @@ export function SegmentedControl(props: SegmentedControlProps) {
   let rootEl: HTMLDivElement | undefined
   let observer: ResizeObserver | undefined
   const items = new Map<string, HTMLButtonElement>()
+  let target = { x: 0, width: 0 }
+  let lastSelected: string | null = null
 
-  const dispatch = (event: SegmentedIndicatorEvent) => {
-    const transition = transitionSegmentedIndicator(untrack(indicator), event)
-    setIndicator(transition.state)
-    const effect = transition.effect
-
-    if (effect?.type === "stop") {
-      x.stop()
-      width.stop()
-
-      return
-    }
-
-    if (effect?.type === "jump") {
-      x.jump(effect.box.x)
-      width.jump(effect.box.width)
-
-      return
-    }
-
-    if (effect?.type !== "animate") return
-    const spring = local.transition ?? SEGMENTED_CONTROL_SPRING
-    animate(x, effect.box.x, spring)
-    animate(width, effect.box.width, spring)
-  }
-
-  const sync = () => {
-    const current = untrack(selected)
+  const syncIndicator = (shouldAnimate: boolean) => {
+    const current = selected()
     const button = current !== null ? items.get(current) : undefined
 
-    dispatch({
-      type: "measured",
-      value: current,
-      box: rootEl && button ? measureOffset(rootEl, button) : null,
-      reducedMotion: prefersReducedMotion(),
-    })
+    if (!rootEl || !button) {
+      setReady(false)
+
+      return
+    }
+
+    const next = measureOffset(rootEl, button)
+
+    if (next.width === 0) return
+
+    target = next
+
+    if (!ready() || !shouldAnimate || reducedMotion()) {
+      x.jump(next.x)
+      width.jump(next.width)
+      setReady(true)
+
+      return
+    }
+
+    const transition = local.transition ?? SEGMENTED_CONTROL_SPRING
+    animate(x, next.x, transition)
+    animate(width, next.width, transition)
   }
 
   onMount(() => {
     if (!("ResizeObserver" in globalThis)) return
 
-    observer = new ResizeObserver(sync)
+    observer = new ResizeObserver(() => {
+      const current = selected()
+      const button = current !== null ? items.get(current) : undefined
+
+      if (!rootEl || !button) return
+
+      const next = measureOffset(rootEl, button)
+
+      if (next.width === 0) return
+
+      if (ready() && next.x === target.x && next.width === target.width) return
+
+      syncIndicator(false)
+    })
 
     if (rootEl) observer.observe(rootEl)
 
     items.forEach((button) => observer?.observe(button))
-  })
-
-  onCleanup(() => {
-    observer?.disconnect()
-    dispatch({ type: "disposed" })
+    onCleanup(() => observer?.disconnect())
   })
 
   createEffect(() => {
-    selected()
-    sync()
+    const current = selected()
+    layoutVersion()
+    const shouldAnimate = ready() && lastSelected !== null && current !== null && current !== lastSelected
+    lastSelected = current
+    syncIndicator(shouldAnimate)
   })
 
   const setSelected = (next: string | null) => {
@@ -210,12 +211,12 @@ export function SegmentedControl(props: SegmentedControlProps) {
   const registerItem = (value: string, el: HTMLButtonElement) => {
     items.set(value, el)
     observer?.observe(el)
-    sync()
+    setLayoutVersion((v) => v + 1)
 
     return () => {
       if (items.get(value) === el) items.delete(value)
       observer?.unobserve(el)
-      sync()
+      setLayoutVersion((v) => v + 1)
     }
   }
 
@@ -243,13 +244,13 @@ export function SegmentedControl(props: SegmentedControlProps) {
         role="group"
         data-component="segmented-control-v2"
         data-slot="segmented-control-v2"
-        data-ready={selectIndicatorReady(indicator()) ? "" : undefined}
+        data-ready={ready() ? "" : undefined}
         classList={{
           ...local.classList,
           [local.class ?? ""]: !!local.class,
         }}
       >
-        <Show when={selectIndicatorReady(indicator())}>
+        <Show when={ready() && selected() !== null}>
           <motion.span data-slot="segmented-control-v2-indicator" aria-hidden="true" style={{ x, width }} />
         </Show>
         {local.children}
@@ -394,3 +395,11 @@ export function SegmentedControlItem(props: SegmentedControlItemProps) {
     </button>
   )
 }
+
+export const SegmentedControlV2 = SegmentedControl
+
+export const SegmentedControlItemV2 = SegmentedControlItem
+
+export type SegmentedControlV2Props = SegmentedControlProps
+
+export type SegmentedControlItemV2Props = SegmentedControlItemProps

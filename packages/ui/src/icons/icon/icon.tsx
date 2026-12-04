@@ -1,22 +1,15 @@
-import { createEffect, onCleanup, type ComponentProps, splitProps } from "solid-js"
-import { artworkNames, isIconName, getIcon, resolveIconName, type IconName } from "../catalog"
-import {
-  ensureIconSpriteHost,
-  isRegisteredIconName,
-  mountRegisteredIcon,
-  registeredIconSymbol,
-  type RegisteredIconName,
-} from "../registry"
+import { onMount, type ComponentProps, splitProps } from "solid-js"
+import { iconNames, isIconName, getIcon, type IconName } from "../catalog"
 import "./icon.css"
 
 const spriteID = "opencode-v2-icon-sprite"
 
-const symbol = (name: string) => `opencode-v2-icon-${name}`
+const symbol = (name: IconName) => `opencode-v2-icon-${name}`
 
 let spriteInserted = false
 
 function spriteContent() {
-  return artworkNames()
+  return iconNames()
     .map((name) => `<symbol id="${symbol(name)}" viewBox="${getIcon(name).viewBox}">${getIcon(name).body}</symbol>`)
     .join("")
 }
@@ -43,43 +36,25 @@ function ensureSprite() {
   svg.style.position = "absolute"
   svg.style.overflow = "hidden"
   svg.innerHTML = spriteContent()
-  ensureIconSpriteHost().append(svg)
+  document.body.insertBefore(svg, document.body.firstChild)
   spriteInserted = true
 }
 
 export interface IconProps extends ComponentProps<"svg"> {
-  /**
-   * A catalog name, or the name of registered artwork (`<owner>:<name>`, see `registerIcons`). An unknown catalog name
-   * draws a plus; a name whose artwork is not registered now draws nothing and keeps its box.
-   */
-  name: IconName | RegisteredIconName | (string & {})
+  name: IconName | (string & {})
   size?: "small" | "normal" | "large"
 }
 
 export function Icon(props: IconProps) {
   const [split, rest] = splitProps(props, ["name", "size"])
 
-  const registered = () => (isRegisteredIconName(split.name) ? split.name : undefined)
-  const iconName = () => resolveIconName(isIconName(split.name) ? split.name : "plus")
-
-  const pixelSize = () => (split.size === "large" ? 20 : split.size === "small" ? 14 : 16)
-
-  const reference = () => {
-    const name = registered()
-
-    return name ? registeredIconSymbol(name) : symbol(iconName())
+  const iconName = (): IconName => {
+    return isIconName(split.name) ? split.name : "plus"
   }
 
-  // Registered artwork brings its own frame on its symbol, which fills the icon's box.
-  const viewBox = () => (registered() ? undefined : getIcon(iconName()).viewBox)
-
-  createEffect(() => {
-    ensureSprite()
-
-    const name = registered()
-
-    if (name) onCleanup(mountRegisteredIcon(name))
-  })
+  const icon = () => getIcon(iconName())
+  const pixelSize = split.size === "small" ? 14 : split.size === "large" ? 20 : 16
+  onMount(ensureSprite)
 
   return (
     <svg
@@ -88,19 +63,21 @@ export function Icon(props: IconProps) {
       data-directional={
         iconName() === "arrow-left" ||
         iconName() === "arrow-right" ||
+        iconName() === "outline-arrow-left" ||
+        iconName() === "outline-arrow-right" ||
         iconName() === "chevron-left" ||
         iconName() === "chevron-right"
           ? ""
           : undefined
       }
-      width={pixelSize()}
-      height={pixelSize()}
-      viewBox={viewBox()}
+      width={pixelSize}
+      height={pixelSize}
+      viewBox={icon().viewBox}
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       aria-hidden={rest["aria-hidden"] ?? "true"}
     >
-      <use href={`#${reference()}`} />
+      <use href={`#${symbol(iconName())}`} />
     </svg>
   )
 }

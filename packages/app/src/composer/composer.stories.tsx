@@ -1,18 +1,16 @@
-import { Show, createEffect, createMemo, on, onMount, type JSX } from "solid-js"
+import { Show, createMemo, onMount, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import type { ModelSelection } from "@/providers/models/selection"
 import { STORY_MODEL, emptySessionDocument, pendingAndQueuedDocument } from "@opencode/session-ui/storybook"
 import { Composer } from "./composer"
 import type { ComposerModel } from "./model"
 import { createComposerEditor } from "./editor/interaction"
-import type { ComposerHistory, ComposerPersistedState, ComposerSuggestion } from "./types"
+import type { ComposerPersistedState, ComposerSuggestion } from "./types"
 import { buildPromptRequest } from "./request"
 import { promptLength } from "./prompt-parts"
 import { SessionPreview } from "@/session/story-model"
 import { Skill } from "@opencode/schema/skill"
 import { resolveSessionComposerSelection } from "@/session/composer/selection"
-
-const pixel = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
 
 const selectedModel = {
   id: STORY_MODEL.id,
@@ -52,24 +50,16 @@ function ComposerStory(props: {
   comments?: ComposerPersistedState["context"]["items"]
   working?: boolean
   stopping?: boolean
-  sending?: boolean
-  suggestions?: "command" | "context" | "none"
+  suggestions?: "command" | "context"
   failure?: boolean
   label?: string
   inspectRequest?: boolean
   continueOnStop?: boolean
   longLabels?: boolean
-  alternate?: "none" | "queue" | "steer"
+  alternate?: "queue" | "steer"
   manySuggestions?: boolean
-  history?: boolean
-  many?: boolean
-  /** File search waits for the story's "Return files" button, like a slow server. */
-  fileSearch?: boolean
   suggestionBoundary?: () => HTMLElement | undefined
 }) {
-  const [fileSearch, setFileSearch] = createStore<{ pending?: string }>({})
-  let returnFiles: (() => void) | undefined
-
   const [draft, setDraft] = createStore<ComposerPersistedState>({
     prompt: props.prompt ?? [{ type: "text", content: "", start: 0, end: 0 }],
     cursor: props.prompt ? promptLength(props.prompt) : 0,
@@ -89,10 +79,8 @@ function ComposerStory(props: {
 
   const modelSelection = {
     ready: Object.assign(() => true, { promise: undefined }),
-    key: () => ({ providerID: modelOption().provider.id, modelID: modelOption().id }),
     current: () => modelOption(),
     recent: () => [modelOption()],
-    favorite: { list: () => [], toggle() {} },
     list: () => [modelOption()],
     cycle() {},
     set() {},
@@ -100,6 +88,7 @@ function ComposerStory(props: {
     setVisibility() {},
     variant: {
       configured: () => STORY_MODEL.variant,
+      selected: () => story.variant,
       current: () => story.variant,
       list: () => ["balanced", "high"],
       set: (variant: string | undefined) => setStory("variant", variant ?? "balanced"),
@@ -155,63 +144,7 @@ function ComposerStory(props: {
     store: [draft, setDraft],
     commands: () => commands,
     context: () => context,
-    searchContextFiles: (query, signal) => {
-      if (!props.fileSearch) return []
-
-      return new Promise<ComposerSuggestion[]>((resolve) => {
-        returnFiles = () => resolve(query.includes("z") ? [] : storyFiles(query))
-        setFileSearch("pending", query)
-        signal?.addEventListener("abort", () => setFileSearch("pending", undefined), { once: true })
-      })
-    },
-    get history(): ComposerHistory | undefined {
-      if (!props.history && !props.many) return undefined
-
-      return {
-        entries: (mode) =>
-          mode === "shell"
-            ? [{ prompt: text("bun typecheck") }]
-            : [
-                { prompt: text("Explain the latest changes") },
-                {
-                  prompt: [
-                    ...text("Review the composer layout\nKeep keyboard navigation accessible"),
-                    {
-                      type: "path",
-                      id: "history-layout",
-                      filename: "layout.png",
-                      mime: "image/png",
-                      path: "C:/shots/layout.png",
-                    },
-                  ],
-                  metadata: "review",
-                },
-                { prompt: text("Run the focused tests") },
-                ...(props.many
-                  ? Array.from({ length: 16 }, (_, index) => ({ prompt: text(`Earlier prompt ${index + 1}`) }))
-                  : []),
-              ],
-        add() {},
-        capture: () => (draft.context.items.some((item) => item.key === "history-comment") ? "review" : undefined),
-        restore: (metadata) =>
-          setDraft(
-            "context",
-            "items",
-            metadata === "review"
-              ? [
-                  {
-                    type: "file",
-                    key: "history-comment",
-                    path: "src/composer.tsx",
-                    selection: { startLine: 12, startChar: 0, endLine: 14, endChar: 0 },
-                    comment: "Keep the search separate from the draft",
-                  },
-                ]
-              : [],
-          ),
-      }
-    },
-    readImage: async () => pixel,
+    searchContextFiles: () => [],
     view: {
       placeholder: () => "Ask anything, / for commands, @ for context...",
       agent: {
@@ -234,25 +167,18 @@ function ComposerStory(props: {
       submit: {
         stopping: () => !!props.stopping,
         working: () => !!props.working,
-        busy: () => !!props.sending,
-        get queue() {
-          const alternate = props.alternate
-
-          if (!alternate || alternate === "none") return undefined
-
-          return {
-            count: () => 0,
-            delivery: () => (alternate === "queue" ? "steer" : "queue"),
-            alternate: () => alternate,
-            editing: () => undefined,
-            confirmEdit() {},
-            undoing: () => false,
-            cancelEdit() {},
-            editFirst: () => false,
-            first() {},
-            steerFirst() {},
-          }
-        },
+        queue: props.alternate
+          ? {
+              count: () => 0,
+              delivery: () => (props.alternate === "queue" ? "steer" : "queue"),
+              alternate: () => props.alternate,
+              editing: () => undefined,
+              confirmEdit() {},
+              undoing: () => false,
+              cancelEdit() {},
+              editFirst: () => false,
+            }
+          : undefined,
         onSubmit: () => {
           const value = draft.prompt.map((part) => ("content" in part ? part.content : `[${part.filename}]`)).join("")
 
@@ -283,7 +209,8 @@ function ComposerStory(props: {
               : `Submitted: ${value}`,
           )
         },
-        onStop: () => setStory("activity", props.continueOnStop ? "POST /interrupt · resume: true" : "Stop requested"),
+        onStop: () =>
+          setStory("activity", props.continueOnStop ? "POST /interrupt · resume: true" : "Stop requested"),
       },
     },
   })
@@ -293,65 +220,18 @@ function ComposerStory(props: {
     model: { selection: modelSelection, paid: true, loading: false },
   } satisfies ComposerModel
 
-  const suggest = (kind: typeof props.suggestions) => {
-    if (kind === "command") return model.openCommands()
-
-    if (kind === "context") return model.openContext()
-
-    model.dispatch({ type: "popover.close" })
-  }
-
   onMount(() => {
-    if (props.suggestions === "command" || props.suggestions === "context") suggest(props.suggestions)
+    if (props.suggestions === "command") model.openCommands()
+
+    if (props.suggestions === "context") model.openContext()
   })
 
-  // The components lab keeps this story mounted across states that differ only in args, so the composer follows them
-  // in place and its own transitions play. The prompt is compared by value: the lab updates its args store in place.
-  // One effect, so the prompt lands before the suggestions open on it: an empty draft opens them inline, typing the
-  // trigger, so a change of either starts over from the state's prompt.
-  createEffect(
-    on(
-      () => [JSON.stringify(props.prompt ?? null), props.suggestions] as const,
-      ([json, kind]) => {
-        const prompt: ComposerPersistedState["prompt"] = JSON.parse(json) ?? text("")
-
-        setDraft({ prompt, cursor: promptLength(prompt) })
-        suggest(kind)
-      },
-      { defer: true },
-    ),
-  )
-  createEffect(
-    on(
-      () => props.label,
-      (label) => setStory("activity", label ?? "Ready"),
-      { defer: true },
-    ),
-  )
-
   return (
-    <div
-      class="mx-auto flex min-h-80 w-full max-w-200 flex-col justify-end gap-3 rounded-xl bg-v2-background-bg-deep p-6"
-      style={{ "min-height": props.many ? "512px" : undefined }}
-    >
+    <div class="mx-auto flex min-h-80 w-full max-w-200 flex-col justify-end gap-3 rounded-xl bg-v2-background-bg-deep p-6">
       <output class="text-12-regular text-text-weak" aria-live="polite">
         {story.activity}
       </output>
       <Composer model={model} borderUnderlay suggestionBoundary={props.suggestionBoundary} />
-      <Show when={props.fileSearch}>
-        <button
-          type="button"
-          class="self-start text-12-regular text-text-weak"
-          disabled={!fileSearch.pending}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => {
-            setFileSearch("pending", undefined)
-            returnFiles?.()
-          }}
-        >
-          {fileSearch.pending === undefined ? "No file search pending" : `Return files for ${fileSearch.pending}`}
-        </button>
-      </Show>
     </div>
   )
 }
@@ -360,72 +240,23 @@ const text = (content: string): ComposerPersistedState["prompt"] => [
   { type: "text", content, start: 0, end: content.length },
 ]
 
-const storyFiles = (query: string): ComposerSuggestion[] =>
-  ["plan.md", "notes.md", "capture.ts", "corpus.ts", "cursor.png", "claude.png"].map((name) => {
-    const path = `${query}/${name}`
-
-    return {
-      id: `file:${path}`,
-      kind: "file",
-      label: path,
-      path,
-      mention: { type: "file", path, content: `@${path}`, start: 0, end: 0 },
-    }
-  })
-
-type FlowArgs = {
-  prompt?: ComposerPersistedState["prompt"]
-  working: boolean
-  stopping: boolean
-  failure: boolean
-  sending: boolean
-  label: string
-  suggestions: "command" | "context" | "none"
-  alternate: "none" | "queue" | "steer"
-  many: boolean
-}
-
 export default {
   title: "OpenCode/Composer/Flow",
   component: Composer,
   parameters: { layout: "centered" },
-  // States that only change the composer's props share this render, so moving between them keeps one composer.
-  args: {
-    working: false,
-    stopping: false,
-    failure: false,
-    sending: false,
-    label: "Ready",
-    suggestions: "none",
-    alternate: "none",
-    many: false,
-  },
-  argTypes: {
-    suggestions: { control: "select", options: ["none", "command", "context"] },
-    alternate: { control: "select", options: ["none", "queue", "steer"] },
-  },
-  render: (args: FlowArgs) => <ComposerStory {...args} />,
 }
 
-export const EmptyDraft = {}
+export const EmptyDraft = { render: () => <ComposerStory /> }
 
-export const PromptHistory = {
-  args: { many: false },
-  render: (args: FlowArgs) => (
-    <div class="w-[min(640px,calc(100vw-32px))]">
-      <ComposerStory {...args} history />
-    </div>
-  ),
+export const TextDraft = { render: () => <ComposerStory prompt={text("Explain this change")} /> }
+
+export const MultilineDraft = {
+  render: () => <ComposerStory prompt={text("Review the implementation\nThen run the focused tests")} />,
 }
-
-export const TextDraft = { args: { prompt: text("Explain this change") } }
-
-export const MultilineDraft = { args: { prompt: text("Review the implementation\nThen run the focused tests") } }
 
 export const MixedAttachments = {
-  render: (args: FlowArgs) => (
+  render: () => (
     <ComposerStory
-      {...args}
       prompt={[
         { type: "text", content: "Review ", start: 0, end: 7 },
         { type: "file", path: "src/app.tsx", content: "@src/app.tsx", start: 7, end: 19 },
@@ -445,14 +276,7 @@ export const MixedAttachments = {
           id: "image-story",
           filename: "layout.png",
           mime: "image/png",
-          blob: { id: "image-story", url: pixel },
-        },
-        {
-          type: "path",
-          id: "path-image-story",
-          filename: "screenshot.png",
-          mime: "image/png",
-          path: "C:/shots/screenshot.png",
+          blob: { id: "image-story", url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" },
         },
       ]}
       comments={[
@@ -469,9 +293,8 @@ export const MixedAttachments = {
 }
 
 export const BrowserElementComment = {
-  render: (args: FlowArgs) => (
+  render: () => (
     <ComposerStory
-      {...args}
       prompt={text("Tidy up the settings page")}
       comments={[
         {
@@ -497,101 +320,102 @@ export const BrowserElementComment = {
   ),
 }
 
-export const ModelAndVariant = { args: { prompt: text("Compare both variants") } }
+export const ModelAndVariant = { render: () => <ComposerStory prompt={text("Compare both variants")} /> }
 
-export const SlashSuggestions = { args: { suggestions: "command" } }
+export const SlashSuggestions = { render: () => <ComposerStory suggestions="command" /> }
 
-export const ContextSuggestions = { args: { suggestions: "context" } }
+export const ContextSuggestions = { render: () => <ComposerStory suggestions="context" /> }
 
-export const SlowFileSearch = { render: (args: FlowArgs) => <ComposerStory {...args} fileSearch /> }
-
-function ConstrainedCommandSuggestionsStory(props: FlowArgs) {
+function ConstrainedCommandSuggestionsStory() {
   let boundary: HTMLDivElement | undefined
 
   return (
     <div class="mx-auto w-full max-w-200">
       <div ref={boundary} data-slot="composer-suggestion-boundary-story" class="h-60" />
-      <ComposerStory {...props} manySuggestions suggestionBoundary={() => boundary} />
+      <ComposerStory suggestions="command" manySuggestions suggestionBoundary={() => boundary} />
     </div>
   )
 }
 
-export const ConstrainedCommandSuggestions = {
-  args: { suggestions: "command" },
-  render: (args: FlowArgs) => <ConstrainedCommandSuggestionsStory {...args} />,
-}
+export const ConstrainedCommandSuggestions = { render: () => <ConstrainedCommandSuggestionsStory /> }
 
 export const DetachedCommandSuggestionBoundary = {
-  args: { suggestions: "command" },
-  render: (args: FlowArgs) => {
+  render: () => {
     const detached = document.createElement("div")
 
-    return <ComposerStory {...args} manySuggestions suggestionBoundary={() => detached} />
+    return <ComposerStory suggestions="command" manySuggestions suggestionBoundary={() => detached} />
   },
 }
 
-export const RunningAndStopping = { args: { working: true, stopping: true, label: "Session is running" } }
+export const RunningAndStopping = { render: () => <ComposerStory working stopping label="Session is running" /> }
 
-export const SteeringFollowUp = { args: { prompt: text("Use this correction at the next boundary"), working: true } }
+export const SteeringFollowUp = {
+  render: () => <ComposerStory prompt={text("Use this correction at the next boundary")} working />,
+}
 
-export const FailedSubmissionRestoration = { args: { prompt: text("Preserve this draft on failure"), failure: true } }
-
-export const Sending = { args: { prompt: text("Run the focused tests"), sending: true } }
+export const FailedSubmissionRestoration = {
+  render: () => <ComposerStory prompt={text("Preserve this draft on failure")} failure />,
+}
 
 export const NewSessionFirstPrompt = {
-  args: { prompt: text("Create the Session and implement the change"), label: "New Session draft" },
+  render: () => (
+    <ComposerStory prompt={text("Create the Session and implement the change")} label="New Session draft" />
+  ),
 }
 
 export const ActiveSessionFollowUp = {
-  args: { prompt: text("Now add focused coverage"), label: "Active Session follow-up" },
+  render: () => <ComposerStory prompt={text("Now add focused coverage")} label="Active Session follow-up" />,
 }
 
 export const RightToLeft = {
   globals: { direction: "rtl" },
-  args: { prompt: text("راجع src/app.tsx ثم شغّل bun test") },
+  render: () => <ComposerStory prompt={text("راجع src/app.tsx ثم شغّل bun test")} />,
 }
 
 export const NarrowLayout = {
   parameters: { viewport: { defaultViewport: "mobile1" } },
-  args: { prompt: text("Verify the narrow Composer") },
-  render: (args: FlowArgs) => (
+  render: () => (
     <div class="w-[340px]">
-      <ComposerStory {...args} />
+      <ComposerStory prompt={text("Verify the narrow Composer")} />
     </div>
   ),
 }
 
 export const ToolbarOverflow = {
-  args: { alternate: "queue", working: true, prompt: text("Keep all controls reachable when the toolbar overflows") },
-  render: (args: FlowArgs) => (
+  args: { alternate: "queue" },
+  argTypes: { alternate: { control: "select", options: ["none", "queue", "steer"] } },
+  render: (args: { alternate: "none" | "queue" | "steer" }) => (
     <div class="w-[min(420px,calc(100vw-80px))]">
-      <ComposerStory {...args} longLabels />
+      <ComposerStory
+        longLabels
+        working
+        prompt={text("Keep all controls reachable when the toolbar overflows")}
+        alternate={args.alternate === "none" ? undefined : args.alternate}
+      />
     </div>
   ),
 }
 
 export const DemoFirstClassSkillIDs = {
   name: "Demo: First-class skill IDs",
-  args: { suggestions: "context", label: "Select a skill from the context menu" },
-  render: (args: FlowArgs) => (
+  render: () => (
     <DemoFrame
       title="First-class skill IDs"
       description="Choose @effect, then Send. The output shows the durable skill ID sent to the prompt API."
     >
-      <ComposerStory {...args} inspectRequest />
+      <ComposerStory suggestions="context" inspectRequest label="Select a skill from the context menu" />
     </DemoFrame>
   ),
 }
 
 export const DemoStructuredCustomCommand = {
   name: "Demo: Structured custom command",
-  render: (args: FlowArgs) => (
+  render: () => (
     <DemoFrame
       title="Structured custom-command input"
       description="Send the draft. Files, agents, and skills remain structured instead of becoming plain command text."
     >
       <ComposerStory
-        {...args}
         inspectRequest
         prompt={[
           { type: "text", content: "/review ", start: 0, end: 8 },
@@ -625,19 +449,17 @@ export const DemoServerOwnedExecutionStatus = {
 
 export const DemoDurableSelectionPrecedence = {
   name: "Demo: Durable selection precedence",
-  args: { label: "Composer is ready", prompt: text("Continue with the resolved Session selection") },
-  render: (args: FlowArgs) => <SelectionPrecedenceDemo {...args} />,
+  render: () => <SelectionPrecedenceDemo />,
 }
 
 export const DemoContinueOnStop = {
   name: "Demo: Continue on Stop",
-  args: { working: true, stopping: true, label: "Session execution is running" },
-  render: (args: FlowArgs) => (
+  render: () => (
     <DemoFrame
       title="Continue admitted work after Stop"
       description="Press Stop. The output shows the interrupt request used by the active Session adapter."
     >
-      <ComposerStory {...args} continueOnStop />
+      <ComposerStory working stopping continueOnStop label="Session execution is running" />
     </DemoFrame>
   ),
 }
@@ -725,7 +547,7 @@ function ServerStatusDemo() {
   )
 }
 
-function SelectionPrecedenceDemo(props: FlowArgs) {
+function SelectionPrecedenceDemo() {
   const [store, setStore] = createStore({ durable: true })
 
   const selection = createMemo(() =>
@@ -758,7 +580,7 @@ function SelectionPrecedenceDemo(props: FlowArgs) {
         >
           {store.durable ? "Remove durable Session state" : "Restore durable Session state"}
         </button>
-        <ComposerStory {...props} />
+        <ComposerStory prompt={text("Continue with the resolved Session selection")} label="Composer is ready" />
       </div>
     </DemoFrame>
   )

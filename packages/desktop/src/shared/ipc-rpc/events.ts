@@ -1,39 +1,25 @@
-import { desktopZoomLevels } from "@opencode/app/desktop-menu"
 import { Schema } from "effect"
 import { Rpc, RpcGroup } from "effect/rpc"
-import { PluginInstalled, PluginMenubarItem, PluginPayload, PluginGuis } from "./plugins"
+import { ExtensionInstalled, ExtensionMenubarItem, ExtensionPayload } from "./extensions"
 
 export class DeepLinksOpened extends Schema.TaggedClass<DeepLinksOpened>()("DeepLinksOpened", {
-  attempt: Schema.Number,
   urls: Schema.Array(Schema.String),
 }) {}
 
-// A Windows toast this window posted was clicked.
-export class ToastActivated extends Schema.TaggedClass<ToastActivated>()("ToastActivated", { tag: Schema.String }) {}
-
 export class MenuCommandTriggered extends Schema.TaggedClass<MenuCommandTriggered>()("MenuCommandTriggered", {
   id: Schema.String,
-  /** A key equivalent chose the item, rather than a click on the menu. */
-  accelerator: Schema.Boolean,
 }) {}
 
 export class WindowFullscreenChanged extends Schema.TaggedClass<WindowFullscreenChanged>()("WindowFullscreenChanged", {
   fullscreen: Schema.Boolean,
 }) {}
 
-// The BrowserWindow's own focus: focus moving into one of its embeds keeps it.
-export class WindowFocusChanged extends Schema.TaggedClass<WindowFocusChanged>()("WindowFocusChanged", {
-  focused: Schema.Boolean,
-}) {}
-
 export class WindowPinchZoomChanged extends Schema.TaggedClass<WindowPinchZoomChanged>()("WindowPinchZoomChanged", {
   enabled: Schema.Boolean,
 }) {}
 
-// `factor` is the window's live zoom, which a pinch can move off `level`, the saved setting.
 export class WindowZoomChanged extends Schema.TaggedClass<WindowZoomChanged>()("WindowZoomChanged", {
   factor: Schema.Number,
-  level: Schema.Literals(desktopZoomLevels),
 }) {}
 
 // Another window wrote to a storage namespace; recipients refresh their in-memory copy.
@@ -44,63 +30,44 @@ export class StorageChanged extends Schema.TaggedClass<StorageChanged>()("Storag
   revision: Schema.Number,
 }) {}
 
-// A main plugin's Ipc state for this window, already encoded with the Ipc's schema.
-export class PluginState extends Schema.TaggedClass<PluginState>()("PluginState", {
+// A main extension's Ipc state for this window, already encoded with the Ipc's schema.
+export class ExtensionState extends Schema.TaggedClass<ExtensionState>()("ExtensionState", {
   ipc: Schema.String,
-  state: PluginPayload,
+  state: ExtensionPayload,
 }) {}
 
-export class PluginEvent extends Schema.TaggedClass<PluginEvent>()("PluginEvent", {
+export class ExtensionEvent extends Schema.TaggedClass<ExtensionEvent>()("ExtensionEvent", {
   ipc: Schema.String,
   name: Schema.String,
-  data: PluginPayload,
+  data: ExtensionPayload,
 }) {}
 
-export class PluginAvailable extends Schema.TaggedClass<PluginAvailable>()("PluginAvailable", {
+export class ExtensionAvailable extends Schema.TaggedClass<ExtensionAvailable>()("ExtensionAvailable", {
   ipc: Schema.String,
   available: Schema.Boolean,
 }) {}
 
-export class PluginsChanged extends Schema.TaggedClass<PluginsChanged>()("PluginsChanged", {
-  list: Schema.Array(PluginInstalled),
+export class ExtensionsChanged extends Schema.TaggedClass<ExtensionsChanged>()("ExtensionsChanged", {
+  list: Schema.Array(ExtensionInstalled),
 }) {}
 
-// The plugin GUIs main lists from the app's own server changed; windows load the new set.
-export class PluginGuisChanged extends Schema.TaggedClass<PluginGuisChanged>()(
-  "PluginGuisChanged",
-  PluginGuis.fields,
+export class ExtensionMenubarItemsChanged extends Schema.TaggedClass<ExtensionMenubarItemsChanged>()(
+  "ExtensionMenubarItemsChanged",
+  { items: Schema.Array(ExtensionMenubarItem) },
 ) {}
-
-export class PluginMenubarItemsChanged extends Schema.TaggedClass<PluginMenubarItemsChanged>()(
-  "PluginMenubarItemsChanged",
-  { items: Schema.Array(PluginMenubarItem) },
-) {}
-
-// Main adopted another background service origin; every window moves its sidecar requests to it.
-export class SidecarChanged extends Schema.TaggedClass<SidecarChanged>()("SidecarChanged", {
-  url: Schema.String,
-}) {}
-
-// The machine woke from sleep; every window checks its server event streams instead of waiting for them to time out.
-export class SystemResumed extends Schema.TaggedClass<SystemResumed>()("SystemResumed", {}) {}
 
 export const DesktopEvent = Schema.Union([
   DeepLinksOpened,
-  ToastActivated,
-  SidecarChanged,
-  SystemResumed,
   MenuCommandTriggered,
   WindowFullscreenChanged,
-  WindowFocusChanged,
   WindowPinchZoomChanged,
   WindowZoomChanged,
   StorageChanged,
-  PluginState,
-  PluginEvent,
-  PluginAvailable,
-  PluginsChanged,
-  PluginGuisChanged,
-  PluginMenubarItemsChanged,
+  ExtensionState,
+  ExtensionEvent,
+  ExtensionAvailable,
+  ExtensionsChanged,
+  ExtensionMenubarItemsChanged,
 ])
 
 export type DesktopEvent = Schema.Schema.Type<typeof DesktopEvent>

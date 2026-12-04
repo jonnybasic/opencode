@@ -1,9 +1,9 @@
 import { describe, expect } from "bun:test"
 import { Effect, Schema, Stream } from "effect"
-import { ai, type LanguageModel, LLMResponse, Media, Message, ToolDefinition } from "../../src/effect.js"
+import { LLM, LLMResponse, Message, ToolDefinition, type LanguageModel, Media } from "../../src/index.js"
 import { AmazonBedrock, Anthropic, Google, OpenAI, XAI } from "../../src/providers.js"
 import { LLMClient } from "../../src/route.js"
-import { tool } from "../../src/tool.js"
+import { Tool } from "../../src/tool.js"
 import { runTools } from "../lib/tool-runtime.js"
 import { recordedTests } from "../recorded-test.js"
 
@@ -89,10 +89,9 @@ const readPdf = ToolDefinition.make({
   description: "Read the attached PDF.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 })
-const readPdfRuntime = tool({
-  name: "read_pdf",
+const readPdfRuntime = Tool.make({
   description: readPdf.description,
-  input: Schema.Struct({ path: Schema.String }),
+  parameters: Schema.Struct({ path: Schema.String }),
   success: Schema.String,
   execute: () => Effect.succeed("PDF read successfully"),
   toModelOutput: () => [
@@ -125,12 +124,11 @@ describe("PDF recorded", () => {
       Effect.gen(function* () {
         expectCode(
           yield* LLMClient.generate(
-            ai.request({
+            LLM.request({
               id: `recorded_pdf_${target.id}_user_input`,
               model: target.model,
               cache: "none",
-              maxTokens: target.maxTokens,
-              temperature: 0,
+              generation: { maxTokens: target.maxTokens, temperature: 0 },
               messages: [
                 Message.user([
                   { type: "media", media: Media.base64(PDF, "application/pdf"), filename: target.filename },
@@ -156,17 +154,16 @@ describe("PDF recorded", () => {
         if (target.id === "gemini") {
           const events = Array.from(
             yield* runTools({
-              request: ai.request({
+              request: LLM.request({
                 id: "recorded_pdf_gemini_tool_result",
                 model: target.model,
                 system:
                   "Call read_pdf exactly once with path verification.pdf, then reply only with the verification code from its PDF.",
                 prompt: "Use read_pdf with path verification.pdf and return the verification code.",
                 cache: "none",
-                maxTokens: target.maxTokens,
-                temperature: 0,
+                generation: { maxTokens: target.maxTokens, temperature: 0 },
               }),
-              tools: [readPdfRuntime],
+              tools: { read_pdf: readPdfRuntime },
             }).pipe(Stream.runCollect),
           )
           expect(events.at(-1)).toMatchObject({ type: "finish", reason: { normalized: "stop" } })
@@ -176,13 +173,12 @@ describe("PDF recorded", () => {
 
         expectCode(
           yield* LLMClient.generate(
-            ai.request({
+            LLM.request({
               id: `recorded_pdf_${target.id}_tool_result`,
               model: target.model,
               system: "Read the PDF returned by the tool and follow the user's response format exactly.",
               cache: "none",
-              maxTokens: target.maxTokens,
-              temperature: 0,
+              generation: { maxTokens: target.maxTokens, temperature: 0 },
               messages: [
                 Message.user(prompt),
                 Message.assistant([{ type: "tool-call", id: "call_pdf_1", name: readPdf.name, input: {} }]),

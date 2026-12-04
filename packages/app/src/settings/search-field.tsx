@@ -66,7 +66,7 @@ export function SettingsSearchField(props: {
         }}
         type="search"
         appearance="base"
-        leadingIcon={<Icon name="magnifying-glass" />}
+        leadingIcon={<Icon name="magnifying-glass" size="small" />}
         value={props.value}
         data-overflow-start={state.overflow.start}
         data-overflow-end={state.overflow.end}
@@ -89,7 +89,7 @@ export function SettingsSearchField(props: {
         placeholder={props.placeholder}
         aria-label={props.placeholder}
         showClearButton={!!props.value}
-        clearIcon="close"
+        clearIcon="circle-xmark"
         onClearClick={clear}
         spellcheck={false}
         autocorrect="off"

@@ -73,7 +73,6 @@ export function DialogSessionList() {
           limit: 50,
           order: "desc",
           parentID: null,
-          archived: false,
         })
         return { query, allProjects, sessions: response.data, error: undefined }
       } catch (error) {
@@ -92,9 +91,8 @@ export function DialogSessionList() {
       .list()
       .filter(
         (session) =>
-          session.time.archived === undefined &&
-          (allProjects() ||
-            (session.projectID === current?.project.id && session.location.directory === current.directory)),
+          allProjects() ||
+          (session.projectID === current?.project.id && session.location.directory === current.directory),
       )
     if (!query) return sessions
     return sessions.filter(
@@ -216,7 +214,6 @@ export function DialogSessionList() {
       options={options()}
       skipFilter={true}
       current={currentSessionID()}
-      focusCurrent={false}
       onFilter={(query) => {
         setFilter(query)
         setSearch(query)

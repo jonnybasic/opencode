@@ -86,10 +86,10 @@ export function activate(context: vscode.ExtensionContext) {
 
       if (startLine === endLine) {
         // Single line selection
-        filepathWithAt += `#${startLine}`
+        filepathWithAt += `#L${startLine}`
       } else {
         // Multi-line selection
-        filepathWithAt += `#${startLine}-${endLine}`
+        filepathWithAt += `#L${startLine}-${endLine}`
       }
     }
 

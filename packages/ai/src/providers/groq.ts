@@ -2,13 +2,12 @@ import { Effect, Schema } from "effect"
 import type { ProviderPackage } from "../provider-package.js"
 import { OpenAIChat } from "../protocols/openai-chat.js"
 import { ProviderShared } from "../protocols/shared.js"
-import type { ProviderAuthOption } from "../route/auth-options.js"
-import { Route } from "../route/client.js"
+import { AuthOptions, type ProviderAuthOption } from "../route/auth-options.js"
+import { Route, type RouteDefaultsInput } from "../route/client.js"
 import { Endpoint } from "../route/endpoint.js"
 import { Protocol } from "../route/protocol.js"
-import { ProviderID, type ModelID, type LLMRequest, type RequestOptions } from "../schema/index.js"
+import { ProviderID, type ModelID, type LLMRequest } from "../schema/index.js"
 import type { OpenAIProviderOptionsInput } from "./openai-options.js"
-import { bearerRouteDefaults, toConfig } from "./settings.js"
 
 export const id = ProviderID.make("groq")
 const baseURL = "https://api.groq.com/openai/v1"
@@ -21,7 +20,7 @@ export type ProviderOptions = Pick<OpenAIProviderOptionsInput, "reasoningEffort"
   readonly user?: string
 }
 
-export type Config = Omit<RequestOptions, "providerOptions"> &
+export type LanguageModelOptions = Omit<RouteDefaultsInput, "providerOptions"> &
   ProviderAuthOption<"optional"> & {
     readonly baseURL?: string
     readonly providerOptions?: ProviderOptions
@@ -29,12 +28,14 @@ export type Config = Omit<RequestOptions, "providerOptions"> &
 
 export type Settings = ProviderPackage.Settings &
   ProviderOptions & {
-    readonly apiKey?: string | false
+    readonly apiKey?: string
     readonly baseURL?: string
   }
 
 const Options = Schema.Struct({
   includeReasoning: Schema.optional(Schema.Boolean),
+  parallelToolCalls: Schema.optional(Schema.Boolean),
+  serviceTier: Schema.optional(Schema.String),
   user: Schema.optional(Schema.String),
 })
 
@@ -45,6 +46,8 @@ export const protocol = Protocol.make({
       ...OpenAIChat.bodyFields,
       reasoning_format: Schema.optional(Schema.Literal("parsed")),
       include_reasoning: Schema.optional(Schema.Boolean),
+      parallel_tool_calls: Schema.optional(Schema.Boolean),
+      service_tier: Schema.optional(Schema.String),
       user: Schema.optional(Schema.String),
     }),
     from: Effect.fn("Groq.fromRequest")(function* (request: LLMRequest) {
@@ -56,6 +59,8 @@ export const protocol = Protocol.make({
         ...(yield* OpenAIChat.fromRequest(request)),
         reasoning_format: gptOSS ? undefined : ("parsed" as const),
         include_reasoning: gptOSS ? options.includeReasoning : undefined,
+        parallel_tool_calls: options.parallelToolCalls,
+        service_tier: options.serviceTier,
         user: options.user,
       }
     }),
@@ -72,8 +77,13 @@ export const route = Route.make({
   framing: OpenAIChat.framing,
 })
 
-export const configure = (input: Config = {}) => {
-  const configured = route.with(bearerRouteDefaults(input, "GROQ_API_KEY", baseURL))
+export const configure = (input: LanguageModelOptions = {}) => {
+  const { apiKey: _apiKey, auth: _auth, baseURL: endpoint, ...defaults } = input
+  const configured = route.with({
+    ...defaults,
+    endpoint: { baseURL: endpoint ?? baseURL },
+    auth: AuthOptions.bearer(input, "GROQ_API_KEY"),
+  })
   return {
     id,
     model: (modelID: string | ModelID) =>
@@ -83,8 +93,8 @@ export const configure = (input: Config = {}) => {
           maxTokensField: "max_completion_tokens",
           reasoningField: "reasoning",
           requireReasoning: false,
+          supportsStrictMode: false,
         },
-        capabilities: { tools: { strict: false } },
       }),
     configure,
   }
@@ -92,7 +102,16 @@ export const configure = (input: Config = {}) => {
 
 export const provider = configure()
 
-export const model: ProviderPackage.Model<Settings, ProviderOptions> = (modelID, settings) =>
-  configure(toConfig(settings)).model(modelID)
+export const model: ProviderPackage.Definition<Settings, ProviderOptions>["model"] = (
+  modelID,
+  { apiKey, baseURL, body, headers, ...providerOptions },
+) =>
+  configure({
+    apiKey,
+    baseURL,
+    headers,
+    http: body === undefined ? undefined : { body },
+    providerOptions,
+  }).model(modelID)
 
 export * as Groq from "./groq.js"

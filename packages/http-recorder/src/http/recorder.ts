@@ -63,11 +63,7 @@ const responseFromSnapshot = (request: HttpClientRequest.HttpClientRequest, snap
 export const redactedErrorRequest = (
   request: HttpClientRequest.HttpClientRequest,
   redactedUrl = redactUrl(request.url),
-) => {
-  // Received requests can carry any method string, which HttpClientRequest.make does not accept.
-  const base = HttpClientRequest.get(redactedUrl)
-  return HttpClientRequest.makeWith(request.method, base.url, base.urlParams, base.hash, base.headers, base.body)
-}
+) => HttpClientRequest.make(request.method)(redactedUrl)
 const transportError = (request: HttpClientRequest.HttpClientRequest, description: string, redactedUrl?: string) =>
   new HttpClientError.HttpClientError({
     reason: new HttpClientError.TransportError({ request: redactedErrorRequest(request, redactedUrl), description }),

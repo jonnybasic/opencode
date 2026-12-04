@@ -143,7 +143,7 @@ describe("HttpApiCodegen.write", () => {
               mtime: Option.none(),
               atime: Option.none(),
               birthtime: Option.none(),
-              dev: 0n,
+              dev: 0,
               ino: Option.none(),
               mode: 0,
               nlink: Option.none(),

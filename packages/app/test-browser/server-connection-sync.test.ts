@@ -12,7 +12,7 @@ test("invalidates disconnected data and synchronizes after each handshake", () =
     const connection = createConnectionSync({
       status,
       invalidate: () => calls.push("invalidate"),
-      connected: (info) => calls.push(`connected:${info.restart}`),
+      connected: (info) => calls.push(`connected:${info.reconnect}`),
     })
 
     return { connection, setStatus, dispose }

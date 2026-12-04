@@ -1,14 +1,13 @@
 import {
-  ai,
-  type AssistantMessage,
-  type LanguageModel,
+  LLM,
   Media,
   Message,
   ToolCallPart,
   ToolDefinition,
   ToolResultPart,
-  type UserMessage,
-} from "../src/effect.js"
+  type ContentPart,
+  type LanguageModel,
+} from "../src/index.js"
 
 export const basicContinuation = ["system", "user-text", "assistant-text", "user-follow-up"] as const
 export const toolContinuation = ["tool-call", "tool-result"] as const
@@ -56,8 +55,8 @@ export function continuationRequest(input: {
 }) {
   const features = new Set(input.features)
   const messages = []
-  const firstUser: Array<UserMessage["content"][number]> = []
-  const firstAssistant: Array<AssistantMessage["content"][number]> = []
+  const firstUser: ContentPart[] = []
+  const firstAssistant: ContentPart[] = []
 
   if (features.has("user-text")) firstUser.push({ type: "text", text: "What is shown here?" })
   if (features.has("user-image"))
@@ -99,7 +98,7 @@ export function continuationRequest(input: {
   if (features.has("user-follow-up"))
     messages.push(Message.user("Continue from this conversation in one short sentence."))
 
-  return ai.request({
+  return LLM.request({
     id: input.id,
     model: input.model,
     system: features.has("system") ? "You are concise. Continue from the provided history." : undefined,
@@ -109,7 +108,6 @@ export function continuationRequest(input: {
     providerOptions: features.has("encrypted-reasoning")
       ? { store: false, include: ["reasoning.encrypted_content"], reasoningSummary: "auto" }
       : undefined,
-    maxTokens: 80,
-    temperature: 0,
+    generation: { maxTokens: 80, temperature: 0 },
   })
 }

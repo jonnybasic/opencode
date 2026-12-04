@@ -1,5 +1,4 @@
 import { createBrowserDraftStore } from "@/runtime/persistence/drafts"
-import { basePath } from "./base-path"
 import type { Platform } from "./platform"
 
 export function createWebPlatform(version: string) {
@@ -58,6 +57,5 @@ function getCurrentServerUrl() {
     return `http://${host}:${import.meta.env.VITE_OPENCODE_SERVER_PORT ?? "4096"}`
   }
 
-  // A build under a base path reaches the server through the same prefix.
-  return location.origin + basePath
+  return location.origin
 }

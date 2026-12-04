@@ -1,41 +1,28 @@
 import { useLocation, useNavigate } from "@solidjs/router"
-import { batch, createEffect, createMemo, createSignal, on, onCleanup, untrack } from "solid-js"
+import { batch, createEffect, on } from "solid-js"
+import { createStore } from "solid-js/store"
 import { createSimpleContext } from "@opencode/ui/context"
 import { useLayout, type LayoutRoute } from "@/shell/state/layout"
-import { useTabs } from "@/shell/tabs/tabs"
-import { useProjectNavigation } from "@/shell/project-navigation"
-import { useServers } from "@/runtime/server/registry"
 import { useCommand } from "@/shell/commands/command"
-import { createSettingsPages } from "@/runtime/plugin/settings-pages"
+import { createSettingsPages } from "@/runtime/extension/settings-pages"
 import { useSettingsServers } from "./servers/inventory"
 import {
-  canReturnToSearchOrigin,
-  createSettingsSearchState,
-  isSearchActive,
-  isSearchExpanded,
-  selectSearchHighlighted,
-  selectSearchQuery,
-  selectSearchScrollTop,
-  selectSearchSelected,
-  transitionSettingsSearch,
-  type SettingsSearchEvent,
-} from "./search-machine"
-import { startSettingsSearchReveal } from "./search-reveal"
-import {
-  isPluginTab,
+  isExtensionTab,
   isProjectTab,
   isRootTab,
+  isServerTab,
   parseSettingsView,
   settingsViewUrl,
-  type SettingsPluginTab,
+  type SettingsExtensionTab,
   type SettingsProjectTab,
   type SettingsRootTab,
+  type SettingsServerTab,
   type SettingsTransientView,
   type SettingsView,
 } from "./route"
 
 export type {
-  SettingsPluginTab,
+  SettingsExtensionTab,
   SettingsHostView,
   SettingsProjectTab,
   SettingsRootTab,
@@ -51,59 +38,37 @@ export const { use: useSettingsSurface, provider: SettingsSurfaceProvider } = cr
     const layout = useLayout()
     const command = useCommand()
     const servers = useSettingsServers()
-    const registry = useServers()
-    const tabs = useTabs()
-    const projectNavigation = useProjectNavigation()
 
     const location = useLocation<{
       settings?: { route: Exclude<LayoutRoute, { type: "settings" }>; view?: SettingsTransientView }
     }>()
 
-    const plugins = createSettingsPages()
+    const extensions = createSettingsPages()
     const open = () => layout.route().type === "settings"
+    const source = () => location.state?.settings?.route ?? { type: "home" as const }
 
-    // While Settings is closed, the current tab is where it would open from.
-    const source = () => {
-      const route = layout.route()
+    const view = () =>
+      parseSettingsView(location.search, servers().length > 1, location.state?.settings?.view, extensions.tabs())
 
-      if (route.type !== "settings") return route
-
-      return location.state?.settings?.route ?? { type: "home" as const }
-    }
-
-    const view = () => parseSettingsView(location.search, location.state?.settings?.view, plugins.tabs())
-
-    // The server of the tab settings opened from, which per-server pages show until another is selected.
-    const sourceServer = createMemo(() => {
-      const route = source()
-
-      if (projectNavigation() && open())
-        return tabs.restoreTab(route)?.server ?? tabs.lastTarget()?.server ?? layout.home.selection().server
-
-      if (route.type === "session") return route.server
-
-      if (route.type === "draft")
-        return tabs.store.find((item) => item.type === "draft" && item.draftID === route.draftID)?.server
-
-      return layout.home.selection().server
+    const [search, setSearch] = createStore<{
+      query: string
+      origin: SettingsView | undefined
+      selected: string
+      highlighted: string
+      scrollTop: number
+      activation: number
+      expanded: boolean
+    }>({
+      query: "",
+      origin: undefined,
+      selected: "",
+      highlighted: "",
+      scrollTop: 0,
+      activation: 0,
+      expanded: true,
     })
 
-    const server = createMemo(() => {
-      const list = servers()
-      const key = view().server ?? sourceServer()
-
-      return (
-        list.find((item) => item.key === key) ??
-        list.find((item) => !!item.connection && registry.local(item.connection)) ??
-        list[0]
-      )
-    })
-
-    const [searchState, setSearchState] = createSignal(createSettingsSearchState())
     let focus: HTMLElement | undefined
-    let screen: HTMLElement | undefined
-    let stopReveal: (() => void) | undefined
-    let revealTimer: ReturnType<typeof setTimeout> | undefined
 
     const show = (view: SettingsView) => {
       const route = layout.route()
@@ -120,74 +85,12 @@ export const { use: useSettingsSurface, provider: SettingsSurfaceProvider } = cr
       })
     }
 
-    const back = () => {
-      const current = view()
-
-      if (current.type === "root") {
-        command.trigger("common.goBack")
-
-        return
-      }
-
-      show({ type: "root", tab: "projects", server: current.server })
-    }
-
-    const stop = () => {
-      clearTimeout(revealTimer)
-      revealTimer = undefined
-      stopReveal?.()
-      stopReveal = undefined
-    }
-
-    // Untracked, so the effect that syncs the view does not rerun for search changes or the reads effects make.
-    const dispatch = (event: SettingsSearchEvent): void =>
-      untrack(() =>
-        batch(() => {
-          const current = searchState()
-          const next = transitionSettingsSearch(current, event)
-
-          if (next.state !== current) setSearchState(next.state)
-          next.effects.forEach((effect) => {
-            if (effect.type === "navigate") return show(effect.view)
-
-            if (effect.type === "exit") return back()
-
-            if (effect.type === "reveal.cancel") return stop()
-
-            if (effect.type === "reveal.highlight") {
-              clearTimeout(revealTimer)
-              revealTimer = setTimeout(
-                () => dispatch({ type: "reveal.timed-out", activation: effect.activation }),
-                effect.timeoutMs,
-              )
-
-              return
-            }
-
-            stop()
-            // The timeout also settles a reveal whose screen is already gone.
-            revealTimer = setTimeout(
-              () => dispatch({ type: "reveal.timed-out", activation: effect.activation }),
-              effect.timeoutMs,
-            )
-
-            if (!screen) return
-            stopReveal = startSettingsSearchReveal(screen, effect.view, {
-              onHighlighted: () => dispatch({ type: "reveal.highlighted", activation: effect.activation }),
-              onCompleted: () => dispatch({ type: "reveal.completed", activation: effect.activation }),
-            })
-          })
-        }),
-      )
-
-    onCleanup(stop)
-
     createEffect(
       on(
         open,
         (value) => {
           if (value) return
-          dispatch({ type: "settings.closed" })
+          setSearch({ query: "", origin: undefined, selected: "", highlighted: "", scrollTop: 0, expanded: true })
 
           if (focus?.isConnected) focus.focus({ preventScroll: true })
           focus = undefined
@@ -200,95 +103,91 @@ export const { use: useSettingsSurface, provider: SettingsSurfaceProvider } = cr
       active: open,
       route: source,
       view,
-      /** The server per-server pages show; undefined only while no server is listed. */
-      server,
-      sourceServer,
-      plugins,
+      extensions,
       search: {
-        query: () => selectSearchQuery(searchState()),
-        active: () => isSearchActive(searchState()),
-        expanded: () => isSearchExpanded(searchState()),
-        selected: () => selectSearchSelected(searchState()),
-        highlighted: () => selectSearchHighlighted(searchState()),
-        scrollTop: () => selectSearchScrollTop(searchState()),
-        canReturn: () => canReturnToSearchOrigin(searchState(), view()),
+        state: search,
         input(query: string) {
-          dispatch({ type: "input.changed", query, view: view() })
+          if (!search.query.trim() && query.trim()) setSearch("origin", { ...view(), target: undefined })
+          setSearch({ query, highlighted: "", scrollTop: 0, expanded: true })
+
+          if (!query.trim()) setSearch({ selected: "", origin: undefined })
         },
         expand() {
-          dispatch({ type: "expanded" })
+          setSearch("expanded", true)
         },
         highlight(id: string) {
-          dispatch({ type: "highlighted", id })
+          setSearch("highlighted", id)
         },
         scroll(scrollTop: number) {
-          dispatch({ type: "scrolled", scrollTop })
+          setSearch("scrollTop", scrollTop)
         },
         open(destination: SettingsView, id: string) {
-          dispatch({ type: "result.opened", id, destination })
-        },
-        /** Opens a Command Palette pick without starting a sidebar search. */
-        reveal(destination: SettingsView) {
-          dispatch({ type: "palette.opened", destination })
+          batch(() => {
+            show({ ...destination, searchActivation: search.activation + 1 })
+            setSearch({ selected: id, highlighted: id, expanded: false, activation: search.activation + 1 })
+          })
         },
         clear() {
-          dispatch({ type: "cleared" })
+          setSearch({ query: "", selected: "", highlighted: "", scrollTop: 0, origin: undefined, expanded: true })
         },
         back() {
-          dispatch({ type: "back.requested", view: view() })
-        },
-        escape() {
-          dispatch({ type: "escape.pressed", view: view() })
-        },
-        /** Lets reveals run in the mounted screen, and stops them when it unmounts. */
-        attach(root: HTMLElement) {
-          screen = root
+          if (!search.query.trim() || !search.selected || !search.origin) return false
+          show(search.origin)
+          setSearch({ selected: "", expanded: true })
 
-          return () => {
-            screen = undefined
-            dispatch({ type: "screen.unmounted" })
-          }
-        },
-        /** The mounted screen reports each view it shows, which starts or ends an activation's reveal. */
-        sync(current: SettingsView) {
-          dispatch({ type: "view.synced", view: current })
+          return true
         },
       },
-      open(tab: SettingsRootTab | SettingsPluginTab = "general") {
+      open(tab: SettingsRootTab | SettingsExtensionTab = "general") {
         show({ type: "root", tab })
       },
-      /** Shows another server on the per-server pages, staying on the current page. */
-      selectServer(server: string) {
-        const current = view()
-
-        if (current.type !== "root") return
-        show({ ...current, server, target: undefined })
+      openServer(server: string, tab: SettingsServerTab = "general") {
+        show({ type: "server", server, tab })
       },
-      openServers(server?: string) {
-        show({ type: "root", tab: "servers", server })
-      },
-      replace(view: SettingsView) {
-        show(view)
+      replaceServer(server: string, tab: SettingsServerTab = "general") {
+        show({ type: "server", server, tab })
       },
       openProject(input: { server: string; project: string; tab?: SettingsProjectTab }) {
-        show({ type: "project", ...input, tab: input.tab ?? "general" })
+        show({
+          type: "project",
+          ...input,
+          parent: servers().length > 1 ? "server" : "root",
+          tab: input.tab ?? "general",
+        })
       },
       select(tab: string) {
         const current = view()
 
         const next: SettingsView =
-          current.type === "root" && (isRootTab(tab) || isPluginTab(tab, plugins.tabs()))
+          current.type === "root" && (isRootTab(tab) || isExtensionTab(tab, extensions.tabs()))
             ? { ...current, tab }
-            : current.type === "project" && isProjectTab(tab)
+            : current.type === "server" && isServerTab(tab)
               ? { ...current, tab }
-              : current
+              : current.type === "project" && isProjectTab(tab)
+                ? { ...current, tab }
+                : current
 
         show({ ...next, target: undefined, subtab: undefined })
       },
       subtab(subtab: SettingsView["subtab"]) {
         show({ ...view(), subtab, target: undefined })
       },
-      back,
+      back() {
+        const current = view()
+
+        if (current.type === "root") {
+          command.trigger("common.goBack")
+
+          return
+        }
+
+        const parent: SettingsView =
+          current.type === "server" || current.parent === "root"
+            ? { type: "root", tab: current.type === "server" ? "general" : "projects" }
+            : { type: "server", server: current.server, tab: "projects" }
+
+        show(parent)
+      },
       close() {
         if (open()) command.trigger("common.goBack")
       },

@@ -1,21 +1,22 @@
 import { expect } from "bun:test"
-import { Effect, Schema, Stream } from "effect"
+import { Effect, Schema } from "effect"
 import {
-  ai,
-  type AssistantMessage,
-  type FinishReason,
-  type LanguageModel,
-  type LLM,
-  LLMEvent,
-  type LLMRequest,
-  LLMResponse,
   Media,
+  LLM,
+  LLMEvent,
+  LLMRequest,
+  LLMResponse,
   Message,
+  ToolRuntime,
   ToolChoice,
   ToolDefinition,
-} from "../src/effect.js"
+  toDefinitions,
+  type ContentPart,
+  type FinishReason,
+  type LanguageModel,
+} from "../src/index.js"
 import { LLMClient } from "../src/route.js"
-import { tool } from "../src/tool.js"
+import { Tool } from "../src/tool.js"
 
 export const weatherToolName = "get_weather"
 
@@ -42,10 +43,9 @@ export const weatherTool = ToolDefinition.make({
   },
 })
 
-export const weatherRuntimeTool = tool({
-  name: weatherToolName,
+export const weatherRuntimeTool = Tool.make({
   description: weatherTool.description,
-  input: Schema.Struct({ city: Schema.String }),
+  parameters: Schema.Struct({ city: Schema.String }),
   success: Schema.Struct({ temperature: Schema.Number, condition: Schema.String }),
   execute: ({ city }) =>
     Effect.succeed(
@@ -60,14 +60,16 @@ export const weatherToolLoopRequest = (input: {
   readonly maxTokens?: number
   readonly temperature?: number | false
 }) =>
-  ai.request({
+  LLM.request({
     id: input.id,
     model: input.model,
     system: input.system ?? "Use the get_weather tool, then answer in one short sentence.",
     prompt: "What is the weather in Paris?",
     cache: "none",
-    maxTokens: input.maxTokens ?? 80,
-    temperature: input.temperature === false ? undefined : (input.temperature ?? 0),
+    generation:
+      input.temperature === false
+        ? { maxTokens: input.maxTokens ?? 80 }
+        : { maxTokens: input.maxTokens ?? 80, temperature: input.temperature ?? 0 },
   })
 
 export const goldenWeatherToolLoopRequest = (input: {
@@ -88,7 +90,39 @@ const restroomImage = () =>
   )
 
 export const runWeatherToolLoop = (request: LLMRequest) =>
-  ai.loop({ ...request, tools: [weatherRuntimeTool] }).pipe(Stream.runCollect)
+  Effect.gen(function* () {
+    const tools = { [weatherToolName]: weatherRuntimeTool }
+    let next = LLMRequest.update(request, { tools: toDefinitions(tools) })
+    const events: LLMEvent[] = []
+
+    for (let step = 0; step < 10; step++) {
+      const response = yield* LLMClient.generate(next)
+      events.push(...response.events.filter((event) => event.type !== "finish"))
+      const calls = response.events.filter(LLMEvent.is.toolCall).filter((call) => !call.providerExecuted)
+      if (calls.length === 0) {
+        const finish = response.events.find(LLMEvent.is.finish)
+        if (finish) events.push(finish)
+        return events
+      }
+
+      const dispatched = yield* Effect.forEach(calls, (call) =>
+        ToolRuntime.dispatch(tools, call).pipe(Effect.map((result) => [call, result] as const)),
+      )
+      events.push(...dispatched.flatMap(([, result]) => result.events))
+      next = LLMRequest.update(next, {
+        messages: [
+          ...next.messages,
+          Message.assistant(assistantContent(response.events)),
+          ...dispatched.map(([call, result]) => Message.tool({ id: call.id, name: call.name, result: result.result })),
+        ],
+      })
+    }
+
+    throw new Error("Weather tool loop exceeded 10 steps")
+  })
+
+const assistantContent = (events: ReadonlyArray<LLMEvent>) =>
+  events.reduce(LLMResponse.reduce, LLMResponse.empty()).message.content
 
 export const expectFinish = (events: ReadonlyArray<LLMEvent>, reason: FinishReason) =>
   expect(events.at(-1)).toMatchObject({ type: "finish", reason: { normalized: reason } })
@@ -152,7 +186,7 @@ const encryptedReasoningOptions = {
 
 type AssistantTextExpectation = string | RegExp
 
-type UserStep = { readonly type: "user"; readonly content: Message.UserContentInput }
+type UserStep = { readonly type: "user"; readonly content: Message.ContentInput }
 type AssistantStep = {
   readonly type: "assistant"
   readonly text?: AssistantTextExpectation
@@ -162,14 +196,14 @@ type AssistantStep = {
   readonly system?: string
   readonly maxTokens?: number
   readonly finish?: FinishReason
-  readonly tools?: LLM.LLMRequestInput["tools"]
-  readonly toolChoice?: LLM.LLMRequestInput["toolChoice"]
+  readonly tools?: LLM.RequestInput["tools"]
+  readonly toolChoice?: LLM.RequestInput["toolChoice"]
   readonly providerOptions?: LLMRequest["providerOptions"]
   readonly assert?: (response: LLMResponse) => void
 }
 type ConversationStep = UserStep | AssistantStep
 
-const user = (content: Message.UserContentInput): ConversationStep => ({ type: "user", content })
+const user = (content: Message.ContentInput): ConversationStep => ({ type: "user", content })
 
 const assistant = {
   expectText: (
@@ -211,7 +245,7 @@ const assertAssistantToolCall = (response: LLMResponse, expected: NonNullable<As
 // encrypted reasoning + text, text, or tool call. Keep mixed interleavings in
 // focused protocol tests where event order can be asserted directly.
 const assistantMessageFromResponse = (response: LLMResponse, step: AssistantStep) => {
-  const content: Array<AssistantMessage["content"][number]> = []
+  const content: ContentPart[] = []
   if (step.reasoning === "openai-encrypted") {
     const reasoning = response.events.find(
       (event): event is Extract<LLMEvent, { readonly type: "reasoning-end" }> =>
@@ -239,7 +273,7 @@ const runGeneratedConversation = (context: GoldenScenarioContext, steps: Readonl
 
       generated += 1
       const response = yield* generate(
-        ai.request({
+        LLM.request({
           id: step.id ? `${context.id}_${step.id}` : `${context.id}_${generated}`,
           model: context.model,
           system: step.system,
@@ -248,7 +282,7 @@ const runGeneratedConversation = (context: GoldenScenarioContext, steps: Readonl
           tools: step.tools,
           toolChoice: step.toolChoice,
           providerOptions: step.providerOptions,
-          ...generation(context, step.maxTokens ?? context.maxTokens ?? 80),
+          generation: generation(context, step.maxTokens ?? context.maxTokens ?? 80),
         }),
       )
       if (step.text !== undefined) assertAssistantText(response.text, step.text)
@@ -310,12 +344,12 @@ const runImageToolResultScenario = (context: GoldenScenarioContext) =>
   Effect.gen(function* () {
     const image = yield* restroomImage()
     const response = yield* generate(
-      ai.request({
+      LLM.request({
         id: `${context.id}_image_tool_result`,
         model: context.model,
         system: "Read images carefully. Reply only with the visible text, lowercase, no punctuation.",
         cache: "none",
-        ...generation(context, context.maxTokens ?? 40),
+        generation: generation(context, context.maxTokens ?? 40),
         messages: [
           Message.user("Use the read_screenshot tool, then reply with the words shown."),
           Message.assistant([{ type: "tool-call", id: "call_screenshot_1", name: screenshotToolName, input: {} }]),

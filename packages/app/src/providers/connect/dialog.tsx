@@ -2,46 +2,68 @@ import { Button } from "@opencode/ui/button"
 import { Badge } from "@opencode/ui/badge"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Icon } from "@opencode/ui/icon"
+import { List } from "@opencode/ui/list"
 import { RadioGroup, RadioItem } from "@opencode/ui/radio"
-import { Checkbox } from "@opencode/ui/checkbox"
 import { Loader } from "@opencode/ui/loader"
-import { Field } from "@opencode/ui/field"
-import { DialogBody, DialogHeader, DialogTitle, DialogTitleGroup, Dialog } from "@opencode/ui/dialog"
-import { RedirectPasteForm } from "@opencode/ui/redirect-paste"
+import { Spinner } from "@opencode/ui/spinner"
+import { TextField } from "@opencode/ui/text-field"
+import { DialogBody, DialogHeader, DialogTitle, Dialog } from "@opencode/ui/dialog"
 import { TextInput } from "@opencode/ui/text-input"
-import { Tooltip } from "@opencode/ui/tooltip"
-import { type Component, createMemo, createUniqueId, For, type JSX, Match, onMount, Show, Switch } from "solid-js"
+import { showToast } from "@/shell/notifications/toast"
+import {
+  type Component,
+  createEffect,
+  createMemo,
+  createUniqueId,
+  For,
+  type JSX,
+  Match,
+  onMount,
+  Show,
+  Switch,
+} from "solid-js"
 import { createStore } from "solid-js/store"
 import { useParams } from "@solidjs/router"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useServerSDK } from "@/runtime/server/client"
-import { consoleProviderName } from "@/providers/catalog/console"
+import { useData } from "@/runtime/server/current"
+import { useGlobal } from "@/runtime/server/runtime"
+import { ServerConnection } from "@/runtime/server/registry"
+import { useProviders } from "@/providers/catalog/providers"
+import { consoleProviderGroup, consoleProviderName } from "@/providers/catalog/console"
 import { useIntegrations } from "@/providers/catalog/integrations"
+import { CustomProviderForm } from "@/providers/credentials/dialog"
 import { ProviderModelGroup, ProviderModelIcon } from "@/providers/models/provider-group"
 import type { ModelSelection } from "@/providers/models/selection"
 import { decode64 } from "@/runtime/persistence/base64"
 import { SettingsList } from "@/settings/list"
+import { useTabs } from "@/shell/tabs/tabs"
 import { Persist, persisted } from "@/runtime/persistence/storage"
 import { Persistence } from "@/runtime/persistence/schema"
 import { Schema } from "effect"
-import type { FormField, IntegrationInfo } from "@opencode/client/promise"
-import { createProviderDialogController, modelKey } from "./controller"
-import { CONSOLE_INTEGRATION, type ProviderDialogBody } from "./dialog-machine"
-import { connectMethods, selectProviderConnectView, type ProviderConnectMethod } from "./machine"
-import type { ProviderFormInput, ProviderFormView } from "./form-machine"
+import {
+  CONSOLE_PROVIDERS,
+  consoleIntegration,
+  createProviderConnectionController,
+  providerFormDefaults,
+  type ProviderConnectMethod,
+} from "./controller"
 import { ConsoleAuthorization } from "./console"
-import { StepActions, WaitingButton } from "./step-actions"
 import { DialogChatGPTPlanWelcome } from "./chatgpt-welcome"
-import { authServerName } from "./remote"
-import { providerAccounts } from "@/settings/providers/accounts"
+import { authServerName, RemoteAuthNotice } from "./remote"
+import { providerAccounts, type ProviderAccount } from "@/settings/providers/accounts"
 import { AccountNameInput } from "@/settings/providers/account-name"
+import { useProviderAccountActions } from "@/settings/providers/account-actions"
 import { IconButton } from "@opencode/ui/icon-button"
 import { Menu } from "@opencode/ui/menu"
-import { writeClipboard } from "@opencode/session-ui/copy"
-import { showToast } from "@/shell/notifications/toast"
-import "@/shell/search-list.css"
 import "./models.css"
+
+const CUSTOM_ID = "_custom"
+
+type IntegrationForm = NonNullable<ProviderConnectMethod["form"]>[number]
+
+type StringForm = Extract<IntegrationForm, { type: "string" }>
 
 export function useProviderConnectController() {
   const [store, setStore] = createStore<{ selected?: string }>({})
@@ -54,27 +76,33 @@ export function useProviderConnectController() {
   }
 }
 
-type ProviderDialogController = ReturnType<typeof createProviderDialogController>
-
-// What a step without a sign-in reads, so the sign-in views never branch on a missing one.
-const NO_CONNECT = selectProviderConnectView({ status: "disposed" })
-
 export const DialogConnectProvider: Component<{
   directory?: string
   /** Connects at the server's default Location instead of the current route's directory. */
   defaultLocation?: boolean
   controller?: ReturnType<typeof useProviderConnectController>
-  /** Opened for one provider from another flow, with no way back to the provider list. */
-  standalone?: boolean
   selection?: ModelSelection
   onDone?: () => void
   onConnected?: (provider: string) => void
 }> = (props) => {
   const fallback = useProviderConnectController()
-  const external = props.controller ?? fallback
+  const controller = props.controller ?? fallback
+
+  const [state, setState] = createStore<{
+    completed: boolean
+    modelProvider?: { id: string; name: string }
+    authorization: boolean
+    chatgptWelcome: boolean
+    picked: boolean
+  }>({
+    completed: false,
+    authorization: false,
+    chatgptWelcome: false,
+    picked: false,
+  })
+
   const language = useLanguage()
   const dialog = useDialog()
-  const params = useParams()
 
   const [welcome, setWelcome, , welcomeReady] = persisted(
     Persist.global("chatgpt-plan-welcome.v1"),
@@ -82,219 +110,119 @@ export const DialogConnectProvider: Component<{
     { seen: false },
   )
 
-  const controller = createProviderDialogController({
-    // A sign-in belongs to the Location where it began, even if the route changes underneath it.
-    directory: props.defaultLocation ? undefined : (props.directory ?? decode64(params.dir)),
-    standalone: !!props.standalone,
-    selected: external.selected,
-    onSelect: external.select,
-    selection: props.selection,
-    onConnected: (provider) => props.onConnected?.(provider),
-  })
-
-  const view = controller.view
-  const frame = () => view().frame
-  const consoleSelected = () => view().provider === CONSOLE_INTEGRATION
+  const reset = controller.reset
+  const back = { current: reset }
+  const consoleSelected = () => CONSOLE_PROVIDERS.has(controller.selected() ?? "")
   let focusHost: HTMLDivElement | undefined
   const holdFocus = () => focusHost?.focus({ preventScroll: true })
 
-  const providerName = () =>
-    consoleSelected() ? language.t("provider.connect.opencode.name") : controller.providerName()
+  const select = (provider?: string) => {
+    back.current = reset
+    setState("picked", true)
+    controller.select(provider)
+  }
 
-  // A Console sign-in through another server is stored on that server, so the header names it.
-  const sdk = useServerSDK()
-  const remoteServer = () => (consoleSelected() && frame() !== "picker" ? authServerName(sdk.server) : undefined)
+  function Content() {
+    return (
+      <Switch>
+        <Match when={controller.selected() === CUSTOM_ID}>
+          <CustomProviderForm autofocus={false} />
+        </Match>
+        <Match
+          keyed
+          when={controller.selected() && controller.selected() !== CUSTOM_ID ? controller.selected() : undefined}
+        >
+          {(provider) => (
+            <ProviderConnection
+              provider={provider}
+              accounts={state.picked}
+              directory={props.directory}
+              defaultLocation={props.defaultLocation}
+              onBack={reset}
+              setBack={(handler) => (back.current = handler)}
+              selection={props.selection}
+              onDone={props.onDone ? () => setState("completed", true) : undefined}
+              onConnected={(methodID) => {
+                props.onConnected?.(provider)
+
+                if (provider === "openai" && methodID === "chatgpt-token-sharing") setState("chatgptWelcome", true)
+              }}
+              onFirstConnection={(provider) => setState("modelProvider", provider)}
+              onAuthorization={(authorization) => setState("authorization", authorization)}
+            />
+          )}
+        </Match>
+        <Match when={true}>
+          <ProviderPicker directory={props.directory} onSelect={select} onPrepare={holdFocus} />
+        </Match>
+      </Switch>
+    )
+  }
 
   return (
     <Dialog
-      size="large"
-      fit
-      preventBackdropDismiss={view().preventBackdropDismiss}
+      preventBackdropDismiss={state.authorization}
+      containerClass={
+        state.modelProvider
+          ? "!h-[min(calc(100vh_-_16px),560px)] !w-[min(calc(100vw_-_16px),640px)]"
+          : consoleSelected() && state.authorization
+            ? "!h-auto !max-h-[min(calc(100vh_-_16px),560px)] !w-[min(calc(100vw_-_16px),640px)]"
+            : "!h-[min(calc(100vh_-_16px),512px)] !w-[min(calc(100vw_-_16px),640px)]"
+      }
       onCloseAutoFocus={(event) => {
-        if (view().completed && props.selection && props.onDone) {
+        if (state.completed && props.onDone) {
           event.preventDefault()
           props.onDone()
         }
 
-        if (!view().chatgptWelcome) return
+        if (!state.chatgptWelcome) return
         void Promise.resolve(welcomeReady.promise).then(() => {
           if (welcome.seen) return
           setWelcome("seen", true)
           void dialog.show(() => <DialogChatGPTPlanWelcome />)
         })
       }}
-      class="[font-family:var(--v2-font-family-sans)]"
+      class="[font-family:var(--v2-font-family-sans)] [&_[data-slot=dialog-header]]:!px-5 [&_[data-slot=dialog-header-title]]:!text-[15px] [&_[data-slot=dialog-header-title]]:!tracking-[-0.13px]"
       classList={{
-        "[&_[data-slot=dialog-header]]:!px-4 [&_[data-slot=dialog-header]]:!pt-3.5 [&_[data-slot=dialog-close-button]]:!mt-0 [&_[data-slot=dialog-close-button]]:!-me-0.5": true,
-        "[&_[data-slot=dialog-header]]:!pb-2": frame() !== "models",
-        "[&_[data-slot=dialog-header-title]]:!text-[15px] [&_[data-slot=dialog-header-title]]:!tracking-[-0.13px]":
-          frame() === "models",
-        "search-dialog": frame() === "picker" || frame() === "accounts",
+        "[&_[data-slot=dialog-header]]:!pt-4 [&_[data-slot=dialog-header]]:!pb-3":
+          consoleSelected() && !state.modelProvider,
+        "[&_[data-slot=dialog-header]]:!pt-5": !!state.modelProvider,
       }}
     >
       <DialogHeader closeLabel={language.t("common.close")}>
         <Switch>
-          <Match when={frame() === "models" && view().provider}>
+          <Match when={state.modelProvider}>
             {(provider) => (
               <div class="flex items-center gap-2">
-                <ProviderModelIcon provider={{ id: provider(), name: controller.providerName() }} class="shrink-0" />
-                <DialogTitle>
-                  {language.t("provider.connect.models.title", { provider: controller.providerName() })}
-                </DialogTitle>
+                <ProviderModelIcon provider={provider()} class="shrink-0" />
+                <DialogTitle>{language.t("provider.connect.models.title", { provider: provider().name })}</DialogTitle>
               </div>
             )}
           </Match>
-          <Match when={view().provider}>
-            {(provider) => (
-              <>
-                <nav
-                  aria-label={language.t("provider.connect.breadcrumb.label")}
-                  class="flex min-w-0 flex-1 items-center gap-1 text-[13px] leading-5 tracking-[-0.04px]"
-                >
-                  <For each={view().crumbs}>
-                    {(crumb, index) => {
-                      const last = () => index() === view().crumbs.length - 1
-                      const target = () => crumb.target
-
-                      const label = () =>
-                        crumb.kind === "root" ? language.t("provider.connect.breadcrumb.root") : providerName()
-
-                      const content = () => (
-                        <>
-                          <Show when={crumb.kind === "provider"}>
-                            <ProviderModelIcon
-                              provider={{ id: provider(), name: providerName() }}
-                              class="shrink-0 text-v2-icon-icon-base"
-                            />
-                          </Show>
-                          <span class="min-w-0 truncate">{label()}</span>
-                        </>
-                      )
-
-                      return (
-                        <>
-                          <Show when={index() > 0}>
-                            <Icon name="chevron-right" class="shrink-0 text-v2-icon-icon-muted" />
-                          </Show>
-                          <Switch>
-                            <Match when={last()}>
-                              {/* A sign-in started from the accounts list ends at the provider, which leads back to it. */}
-                              <Show
-                                when={target()}
-                                fallback={
-                                  <span class="flex min-w-0 items-center gap-1.5 font-[530] text-v2-text-text-base">
-                                    {content()}
-                                  </span>
-                                }
-                              >
-                                {(value) => (
-                                  <button
-                                    type="button"
-                                    class="flex min-w-0 items-center gap-1.5 rounded-[4px] font-[530] text-v2-text-text-base hover:text-v2-text-text-muted"
-                                    onClick={() => controller.navigate(value())}
-                                  >
-                                    {content()}
-                                  </button>
-                                )}
-                              </Show>
-                            </Match>
-                            <Match when={target()}>
-                              {(value) => (
-                                <button
-                                  type="button"
-                                  class="flex min-w-0 shrink items-center gap-1.5 rounded-[4px] font-[440] text-v2-text-text-faint hover:text-v2-text-text-base"
-                                  onClick={() => controller.navigate(value())}
-                                >
-                                  {content()}
-                                </button>
-                              )}
-                            </Match>
-                            <Match when={true}>
-                              <span class="flex min-w-0 shrink items-center gap-1.5 font-[440] text-v2-text-text-faint">
-                                {content()}
-                              </span>
-                            </Match>
-                          </Switch>
-                        </>
-                      )
-                    }}
-                  </For>
-                </nav>
-                {/* The breadcrumb shows where the dialog is; the dialog itself is named for what it does. */}
-                <div class="sr-only">
-                  <DialogTitle>{language.t("provider.connect.title", { provider: providerName() })}</DialogTitle>
-                </div>
-              </>
-            )}
+          <Match when={controller.selected()}>
+            <button
+              type="button"
+              class="flex size-5 items-center justify-center rounded-sm text-v2-icon-icon-muted hover:bg-v2-overlay-simple-overlay-hover focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:outline-none"
+              onClick={() => back.current()}
+              aria-label={language.t("common.goBack")}
+            >
+              <Icon name="arrow-left" size="small" />
+            </button>
           </Match>
           <Match when={true}>
-            <DialogTitleGroup
-              title={language.t("dialog.provider.title")}
-              description={language.t("dialog.provider.description")}
-            />
+            <DialogTitle>{language.t("command.provider.connect")}</DialogTitle>
           </Match>
         </Switch>
-        <Show when={remoteServer()}>
-          {(server) => (
-            <Tooltip
-              value={language.t("provider.connect.remote.description")}
-              placement="bottom"
-              contentClass="!max-w-64 !whitespace-normal"
-              triggerTabIndex={0}
-              class="me-3 flex min-w-0 shrink-0 !cursor-default items-center gap-1.5 rounded-sm text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted"
-            >
-              <Icon name="server" class="shrink-0 text-v2-icon-icon-muted" />
-              <span class="max-w-40 truncate">{language.t("provider.connect.remote.label", { server: server() })}</span>
-            </Tooltip>
-          )}
-        </Show>
       </DialogHeader>
       <DialogBody
-        class={`min-h-0 flex-1 overflow-hidden ${
-          frame() === "provider" || frame() === "models"
-            ? `px-2 ${frame() === "models" ? "pb-0" : "pb-2"}`
-            : "px-2 pb-2"
-        }`}
+        class={`min-h-0 flex-1 overflow-hidden px-2 ${state.modelProvider || consoleSelected() ? "pb-0" : "pb-2"}`}
       >
-        {/* Outside the scrolling content, so it can reach across the body's padding without scrolling sideways. */}
-        <Show when={frame() === "accounts"}>
-          <div data-slot="search-dialog-divider" class="!-mx-2" />
-        </Show>
         <div ref={focusHost} tabIndex={-1} class="flex min-h-0 flex-1 flex-col outline-none">
-          <Show
-            keyed
-            when={view().provider}
-            fallback={<ProviderPicker directory={props.directory} onSelect={controller.select} onPrepare={holdFocus} />}
-          >
-            {(provider) => <ProviderSteps provider={provider} controller={controller} />}
-          </Show>
+          <Content />
         </div>
       </DialogBody>
     </Dialog>
   )
-}
-
-const CLAUDE_CODE_SETUP_URL = "https://code.claude.com/docs/en/setup"
-
-const STEP_CLASS =
-  "flex flex-col items-start gap-5 px-2 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted"
-
-const methodLabel = (language: ReturnType<typeof useLanguage>, value: ProviderConnectMethod) =>
-  value.type === "key" ? (value.label ?? language.t("provider.connect.method.apiKey")) : value.label
-
-const METHOD_ICON = {
-  oauth: "select-element",
-  key: "keyboard",
-  command: "terminal",
-  external: "server",
-} as const satisfies Record<ProviderConnectMethod["type"], string>
-
-// The TUI's integration groups, with connected integrations pulled up into their own group first. Unlike the TUI,
-// Go comes before Console here.
-const POPULAR = ["opencode-go", "opencode", "openai", "github-copilot", "anthropic", "google"]
-
-const providerNote = (id: string) => {
-  if (id === "opencode-go") return "dialog.provider.opencodeGo.tagline" as const
 }
 
 function ProviderPicker(props: { directory?: string; onSelect: (provider: string) => void; onPrepare?: () => void }) {
@@ -304,52 +232,47 @@ function ProviderPicker(props: { directory?: string; onSelect: (provider: string
   const [store, setStore] = createStore<{
     filter: string
     active?: string
+    connecting?: string
   }>({
     filter: "",
   })
 
-  // MCP servers are connected and managed from the MCP dialog, not here. OpenCode Go connects through OpenCode, so
-  // it's only listed for people who already saved a Go key.
+  const featured = ["opencode-go", "opencode", "anthropic", "openai", "google", "openrouter", "vercel"]
+  const custom = () => ({ id: CUSTOM_ID, name: language.t("dialog.provider.custom.label") })
+
   const all = createMemo(() => {
+    language.locale()
     const query = store.filter.trim().toLowerCase()
 
-    return integrations
-      .list()
-      .filter((row) => row.metadata?.source !== "mcp")
-      .filter((row) => row.id !== "opencode-go" || row.connections.some((item) => item.type === "credential"))
-      .filter((row) => !query || `${row.id} ${row.name}`.toLowerCase().includes(query))
+    const values = [custom(), ...integrations.list()]
+
+    if (!query) return values
+
+    return values.filter((provider) => `${provider.id} ${provider.name}`.toLowerCase().includes(query))
   })
 
-  const connected = createMemo(() =>
-    all()
-      .filter((row) => row.connections.length > 0)
-      .toSorted((a, b) => a.name.localeCompare(b.name)),
-  )
-
-  const unconnected = createMemo(() => all().filter((row) => row.connections.length === 0))
-
   const popular = createMemo(() =>
-    unconnected()
-      .filter((row) => POPULAR.includes(row.id))
-      .toSorted((a, b) => POPULAR.indexOf(a.id) - POPULAR.indexOf(b.id)),
+    all()
+      .filter((provider) => featured.includes(provider.id))
+      .sort((a, b) => featured.indexOf(a.id) - featured.indexOf(b.id)),
   )
 
-  const services = createMemo(() =>
-    unconnected()
-      .filter((row) => !POPULAR.includes(row.id))
-      .toSorted((a, b) => a.name.localeCompare(b.name)),
+  const other = createMemo(() =>
+    all()
+      .filter((provider) => !featured.includes(provider.id))
+      .sort((a, b) => {
+        if (a.id === CUSTOM_ID) return -1
+
+        if (b.id === CUSTOM_ID) return 1
+
+        return a.name.localeCompare(b.name)
+      }),
   )
 
-  const groups = () => [
-    { title: language.t("dialog.provider.connected"), items: connected },
-    { title: language.t("dialog.provider.group.popular"), items: popular },
-    { title: language.t("dialog.provider.group.services"), items: services },
-  ]
+  const rows = createMemo(() => [...popular(), ...other()])
 
-  // An integration that only reads environment variables has nothing to connect from here.
-  const disabled = (row: IntegrationInfo) => connectMethods(row).length === 0 && providerAccounts(row).length === 0
-
-  const rows = createMemo(() => [...connected(), ...popular(), ...services()].filter((row) => !disabled(row)))
+  const accountCount = (provider: { id: string }) =>
+    providerAccounts(integrations.list().find((integration) => integration.id === provider.id)).length
 
   let picker: HTMLDivElement | undefined
   let search: HTMLInputElement | undefined
@@ -385,102 +308,87 @@ function ProviderPicker(props: { directory?: string; onSelect: (provider: string
   }
 
   return (
-    <div ref={picker} class="flex min-h-0 flex-1 flex-col gap-0.5" onKeyDown={handleKeyDown}>
-      <div class="search-dialog-search shrink-0 after:!-mx-2">
+    <div ref={picker} class="flex min-h-0 flex-1 flex-col gap-4" onKeyDown={handleKeyDown}>
+      <div class="shrink-0 px-1 pt-px">
         <TextInput
           ref={search}
           type="search"
-          class="!h-8 !w-full [font-family:var(--v2-font-family-sans)]"
-          leadingIcon={<Icon name="magnifying-glass" />}
-          placeholder={language.t("common.search.placeholder")}
-          aria-label={language.t("dialog.provider.search.placeholder")}
+          class="!w-full [font-family:var(--v2-font-family-sans)]"
+          leadingIcon={<Icon name="magnifying-glass" size="small" />}
+          placeholder={language.t("dialog.provider.search.placeholder")}
           value={store.filter}
           onInput={(event) => {
             setStore({ filter: event.currentTarget.value, active: undefined })
           }}
         />
       </div>
-      <div class="relative flex min-h-0 flex-1 flex-col">
-        <div class="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pb-8 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <For each={groups()}>
+      <div class="relative min-h-0 flex-1">
+        <div class="flex size-full min-h-0 flex-col gap-4 overflow-y-auto pb-8 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <For
+            each={[
+              { title: language.t("dialog.provider.group.popular"), items: popular },
+              { title: language.t("dialog.provider.group.other"), items: other },
+            ]}
+          >
             {(group) => (
               <Show when={group.items().length > 0}>
-                <section class="flex flex-col gap-0.5">
-                  <div class="px-2 pt-2.5 pb-0.5 text-[12px] font-[440] leading-[18px] tracking-[0.05px] text-v2-text-text-faint">
+                <section class="flex flex-col">
+                  <div class="px-3 pb-2 text-[13px] font-[440] leading-text-compact tracking-[-0.04px] text-v2-text-text-muted">
                     {group.title}
                   </div>
                   <For each={group.items()}>
-                    {(provider) => {
-                      const connection = () => provider.connections[0]
-
-                      // The server lists the active account first.
-                      const account = () => {
-                        const current = connection()
-
-                        if (!current) return
-
-                        return current.type === "credential" ? current.label : `$${current.name}`
-                      }
-
-                      return (
-                        <button
-                          type="button"
-                          data-provider-id={provider.id}
-                          class="flex min-h-8 w-full items-center gap-2 rounded-md py-1.5 ps-2 pe-2 text-left text-[13px] leading-5 tracking-[-0.04px] hover:bg-v2-overlay-simple-overlay-hover focus-visible:-outline-offset-2 disabled:pointer-events-none"
-                          classList={{ "bg-v2-overlay-simple-overlay-hover": store.active === provider.id }}
-                          onMouseEnter={() => setStore("active", provider.id)}
-                          disabled={disabled(provider)}
-                          onClick={() => connect(provider.id)}
-                        >
-                          <ProviderModelIcon
-                            provider={provider}
-                            class={`shrink-0 text-v2-icon-icon-base ${disabled(provider) ? "opacity-50" : ""}`}
-                          />
-                          <span
-                            class="min-w-0 truncate font-[440]"
-                            classList={{
-                              "text-v2-text-text-base": !disabled(provider),
-                              "text-v2-text-text-faint": disabled(provider),
-                            }}
+                    {(provider) => (
+                      <button
+                        type="button"
+                        data-provider-id={provider.id}
+                        class="flex min-h-9 w-full items-center gap-2 rounded-md px-3 py-2.5 text-left text-[13px] leading-text-compact tracking-[-0.04px] hover:bg-v2-overlay-simple-overlay-hover focus:bg-v2-overlay-simple-overlay-hover focus:outline-none"
+                        classList={{ "bg-v2-overlay-simple-overlay-hover": store.active === provider.id }}
+                        onMouseEnter={() => setStore("active", provider.id)}
+                        disabled={store.connecting !== undefined}
+                        aria-busy={store.connecting === provider.id}
+                        onClick={() => connect(provider.id)}
+                      >
+                        <ProviderModelIcon provider={provider} class="shrink-0 text-v2-icon-icon-base" />
+                        <span class="min-w-0 truncate font-[530] text-v2-text-text-base">{provider.name}</span>
+                        <Show when={accountCount(provider) > 0}>
+                          <Badge
+                            variant="subtle"
+                            class="shrink-0"
+                            aria-label={language.plural("dialog.provider.accounts.count", accountCount(provider), {
+                              count: accountCount(provider),
+                            })}
                           >
-                            {provider.name}
+                            {accountCount(provider)}
+                          </Badge>
+                        </Show>
+                        <Show when={CONSOLE_PROVIDERS.has(provider.id) && accountCount(provider) === 0}>
+                          <span class="min-w-0 truncate font-[440] text-v2-text-text-muted">
+                            {language.t(
+                              provider.id === "opencode"
+                                ? "dialog.provider.opencode.tagline"
+                                : "dialog.provider.opencodeGo.tagline",
+                            )}
                           </span>
-                          <Show when={disabled(provider)}>
-                            <span class="min-w-0 truncate font-[440] text-v2-text-text-faint">
-                              {language.t("dialog.provider.environmentOnly")}
-                            </span>
-                          </Show>
-                          <Show when={!disabled(provider) && !account() && providerNote(provider.id)}>
-                            {(key) => (
-                              <span class="min-w-0 shrink-[999] truncate font-[440] text-v2-text-text-muted">
-                                {language.t(key())}
-                              </span>
-                            )}
-                          </Show>
-                          <Show when={account()}>
-                            {(label) => (
-                              <Badge data-slot="provider-connected" class="min-w-0 shrink truncate">
-                                {label()}
-                              </Badge>
-                            )}
-                          </Show>
-                          <Show when={!!connection()?.status}>
-                            <span
-                              data-slot="provider-status"
-                              class="ms-auto shrink-0 font-[440] text-[var(--v2-state-fg-warning)]"
-                            >
-                              {language.t("dialog.provider.needsSignIn")}
-                            </span>
-                          </Show>
-                        </button>
-                      )
-                    }}
+                          <span class="flex h-4 shrink-0 items-center rounded-xs border-[0.5px] border-v2-border-border-base bg-v2-background-bg-layer-03 px-1 text-[11px] font-[530] leading-none tracking-[0.05px] text-v2-text-text-muted">
+                            {language.t("dialog.provider.tag.recommended")}
+                          </span>
+                        </Show>
+                        <Show when={provider.id === CUSTOM_ID}>
+                          <span class="flex h-4 shrink-0 items-center rounded-xs border-[0.5px] border-v2-border-border-base bg-v2-background-bg-layer-03 px-1 text-[11px] font-[530] leading-none tracking-[0.05px] text-v2-text-text-muted">
+                            {language.t("settings.providers.tag.custom")}
+                          </span>
+                        </Show>
+                        <Show when={store.connecting === provider.id}>
+                          <Spinner class="ml-auto size-4 shrink-0 text-v2-icon-icon-muted" />
+                        </Show>
+                      </button>
+                    )}
                   </For>
                 </section>
               </Show>
             )}
           </For>
-          <Show when={all().length === 0}>
+          <Show when={rows().length === 0}>
             <div class="flex h-24 items-center justify-center text-[13px] font-[440] text-v2-text-text-muted">
               {language.t("dialog.provider.empty")}
             </div>
@@ -488,396 +396,575 @@ function ProviderPicker(props: { directory?: string; onSelect: (provider: string
         </div>
         <div
           class="pointer-events-none absolute inset-x-0 bottom-0 h-10"
-          style={{ background: "linear-gradient(to bottom, transparent, var(--v2-background-bg-base))" }}
+          style={{ background: "linear-gradient(to bottom, transparent, var(--v2-background-bg-layer-01))" }}
         />
       </div>
     </div>
   )
 }
 
-function ProviderSteps(props: { provider: string; controller: ProviderDialogController }) {
+function ProviderConnection(props: {
+  provider: string
+  directory?: string
+  defaultLocation?: boolean
+  onBack: () => void
+  setBack: (handler: () => void) => void
+  selection?: ModelSelection
+  onDone?: () => void
+  onConnected?: (methodID?: string) => void
+  onFirstConnection: (provider: { id: string; name: string }) => void
+  onAuthorization: (authorization: boolean) => void
+  accounts?: boolean
+}) {
+  const dialog = useDialog()
+  const params = useParams()
   const language = useLanguage()
   const platform = usePlatform()
   const sdk = useServerSDK()
-  const isConsole = props.provider === CONSOLE_INTEGRATION
-  const onRemote = authServerName(sdk.server) !== undefined
-  const view = props.controller.view
-  const connect = () => view().connect ?? NO_CONNECT
-  const body = createMemo(() => view().body)
+  const data = useData()
+  const global = useGlobal()
+  const tabs = useTabs()
+  // A sign-in belongs to the Location where it began, even if the route changes underneath it.
+  const initialDirectory = props.defaultLocation ? undefined : (props.directory ?? decode64(params.dir))
+  const directory = () => initialDirectory
+  const location = () => (initialDirectory ? { directory: initialDirectory } : undefined)
+  const providers = useProviders(directory)
+  const integrations = useIntegrations(directory)
+  const accountActions = useProviderAccountActions(directory)
+  const integrationID = consoleIntegration(props.provider)
+  const isConsole = CONSOLE_PROVIDERS.has(props.provider)
+  const remote = isConsole && authServerName(sdk.server) !== undefined
 
-  const copyText = async (text: string) => {
-    const written = await (
-      platform.writeClipboardText ? platform.writeClipboardText(text).then(() => true) : writeClipboard(text)
-    ).catch(() => false)
+  const [state, setState] = createStore<{
+    copied: boolean
+    copyFailed: boolean
+    firstConnection?: boolean
+    models: boolean
+    noModels: boolean
+    catalogPending: boolean
+    selectedModel: string
+    collapsed: Record<string, boolean>
+    adding: boolean
+    direct: boolean
+    confirming?: string
+    switching?: string
+    activating?: string
+    renaming?: string
+  }>({
+    adding: false,
+    direct: false,
+    copied: false,
+    copyFailed: false,
+    models: false,
+    noModels: false,
+    // The workspace providers had not loaded when the wait ran out.
+    catalogPending: false,
+    selectedModel: "",
+    collapsed: {},
+  })
 
-    if (written)
-      return showToast({
+  // Sorted by name so rows stay put when the server moves the active account first.
+  const serverAccounts = () =>
+    providerAccounts(integrations.list().find((integration) => integration.id === props.provider))
+
+  const accounts = () => serverAccounts().toSorted((a, b) => a.label.localeCompare(b.label) || a.id.localeCompare(b.id))
+
+  const activeAccount = () => state.activating ?? serverAccounts()[0]?.id
+
+  const showAccounts = () => !!props.accounts && !state.adding && accounts().length > 0
+
+  const controller = createProviderConnectionController({
+    provider: () => integrationID,
+    // A Go service-account key still belongs to the `opencode-go` integration (zen/go/v1),
+    // exactly as before; only the sign-in is shared with the Console.
+    keyProvider: () => props.provider,
+    directory,
+    manual: () => isConsole || (!!props.accounts && accounts().length > 0),
+    prepare: isConsole ? prepareConsoleCatalog : undefined,
+    pollInterval: isConsole ? 500 : undefined,
+    onComplete: () => {
+      const method = controller.currentMethod()
+      props.onConnected?.(method?.type === "oauth" ? method.id : undefined)
+      // The picker only lists the newest model per family by default, which hides most of
+      // what a new connection just unlocked. Show everything the connected integration offers.
+      global.models.show(connectionModels().map((model) => ({ providerID: model.providerID, modelID: model.id })))
+
+      if (state.catalogPending) {
+        setState("noModels", true)
+
+        return
+      }
+
+      if (state.firstConnection) {
+        const first = connectionGroups()[0]?.models[0]
+
+        if (first) {
+          setState({ models: true, selectedModel: modelKey(first) })
+          props.onFirstConnection({ id: props.provider, name: provider().name })
+
+          return
+        }
+
+        // Keep the "connected, but no models" state visible so the workspace can be fixed.
+        if (isConsole) {
+          setState("noModels", true)
+
+          return
+        }
+      }
+
+      dialog.close()
+      showToast({
         variant: "success",
         icon: "circle-check",
-        title: language.t("common.copied"),
-        description: text,
+        title: language.t("provider.connect.toast.connected.title", { provider: provider().name }),
+        description: language.t("provider.connect.toast.connected.description", { provider: provider().name }),
       })
-    showToast({ variant: "error", title: language.t("provider.connect.copyFailed") })
+    },
+  })
+
+  // Captured before the new credential lands, so the connection itself never counts as existing.
+  createEffect(() => {
+    if (state.firstConnection !== undefined) return
+    const existing = providers.anyConnection()
+
+    if (existing === undefined) return
+    setState("firstConnection", !existing)
+  })
+
+  const connectionProviders = createMemo(() =>
+    (data.location.provider.list(location()) ?? []).filter(
+      (provider) => provider.id === props.provider || provider.integrationID === integrationID,
+    ),
+  )
+
+  const connectionModels = createMemo(() => {
+    const ids = new Set(connectionProviders().map((provider) => provider.id))
+
+    return (data.location.model.list(location()) ?? []).filter(
+      (model) => ids.has(model.providerID) && model.enabled && model.status !== "deprecated",
+    )
+  })
+
+  const connectionGroups = createMemo(() => {
+    const models = connectionModels()
+
+    return connectionProviders()
+      .map((provider) => ({ provider, models: models.filter((model) => model.providerID === provider.id) }))
+      .filter((group) => group.models.length > 0)
+  })
+
+  const managedProviders = createMemo(() => (isConsole ? consoleProviderGroup(connectionProviders()) : undefined))
+
+  // The server loads the Console workspace's providers after the grant lands, so the first refresh
+  // can still show only the free catalog. Poll briefly for the workspace providers before moving on.
+  async function prepareConsoleCatalog(active: () => boolean) {
+    if (controller.currentMethod()?.type === "key") return active()
+
+    const loaded = () =>
+      managedProviders() !== undefined || connectionProviders().some((provider) => provider.id !== "opencode")
+
+    const deadline = Date.now() + 10_000
+
+    while (!loaded() && active() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250))
+
+      if (!active()) return false
+      data.location.provider.invalidate(location())
+      data.location.model.invalidate(location())
+      await Promise.all([data.location.provider.sync(location()), data.location.model.sync(location())]).catch(
+        () => undefined,
+      )
+    }
+
+    setState("catalogPending", !loaded())
+
+    return active()
   }
 
-  const name = props.controller.providerName
+  const connectionGroupName = (name: string) => {
+    const managed = managedProviders()
+
+    return managed ? consoleProviderName(managed, name) : name
+  }
+
+  const modelKey = (model: { providerID: string; id: string }) => `${model.providerID}:${model.id}`
+  const selectedModel = () => connectionModels().find((model) => modelKey(model) === state.selectedModel)
+
+  const copyLink = async () => {
+    const url = controller.authorization()?.url
+
+    if (!url) return
+
+    const copied = await Promise.resolve()
+      .then(() => (platform.writeClipboardText ? platform.writeClipboardText(url) : navigator.clipboard.writeText(url)))
+      .then(() => true)
+      .catch(() => false)
+
+    if (controller.authorization()?.url !== url) return
+    setState({ copied, copyFailed: !copied })
+  }
+
+  createEffect(() => {
+    controller.authorization()?.attemptID
+    setState({ copied: false, copyFailed: false })
+  })
+  createEffect(() => {
+    const current = controller.auth.state()
+    props.onAuthorization(
+      controller.authorization() !== undefined && (current === "waiting" || current === "refreshing"),
+    )
+  })
+
+  const provider = createMemo(() => ({
+    id: props.provider,
+    name:
+      integrations.list().find((item) => item.id === props.provider)?.name ??
+      providers.all().get(props.provider)?.name ??
+      controller.integration()?.name ??
+      props.provider,
+  }))
+
+  const methodLabel = (value?: { type?: string; label?: string }) => {
+    if (!value) return ""
+
+    if (value.type === "key") return language.t("provider.connect.method.apiKey")
+
+    return value.label ?? ""
+  }
+
+  const methodDetails = (value?: { type?: string; label?: string }) => {
+    const label = methodLabel(value)
+    const suffix = value?.label?.match(/\s+\((browser|headless)\)$/i)
+    const hint = suffix?.[1]
+
+    return {
+      label: suffix ? label.slice(0, -suffix[0].length) : label,
+      hint:
+        hint?.toLowerCase() === "headless"
+          ? language.t("provider.connect.method.headless")
+          : hint?.toLowerCase() === "browser" || (!hint && value?.type === "key")
+            ? language.t("provider.connect.method.browser")
+            : undefined,
+    }
+  }
 
   const code = createMemo(() => {
-    const authorization = connect().authorization
+    const authorization = controller.authorization()
 
     if (!authorization) return
     const userCode = new URL(authorization.url).searchParams.get("user_code")
 
     if (userCode) return userCode
-    // Device sign-ins put the code after a colon ("Enter code: ABCD-1234"); other instructions are not a code.
     const instructions = authorization.instructions
 
     if (instructions?.includes(":")) return instructions.split(":").pop()?.trim()
+
+    return instructions
   })
 
-  // Asks one visible field at a time, like the TUI, so `when` conditions see every earlier answer.
+  const keyIndex = () => controller.methods().findIndex((method) => method.type === "key")
+  const oauthIndex = () => controller.methods().findIndex((method) => method.type === "oauth")
+
+  const consoleSignIn = () =>
+    isConsole &&
+    !state.noModels &&
+    controller.currentMethod()?.type === "oauth" &&
+    controller.auth.state() !== "error" &&
+    controller.authorization()?.mode === "auto"
+
+  const consoleStarting = () => controller.currentMethod()?.type === "oauth" && controller.auth.state() === "pending"
+
+  const consoleIntro = () =>
+    isConsole && !controller.loading() && (controller.methodIndex() === undefined || consoleStarting())
+
   function AuthFormView() {
-    const form = () => connect().form
-    const send = (event: ProviderFormInput) => props.controller.input({ type: "form", event })
+    const defaults = providerFormDefaults(controller.currentMethod()?.form)
 
-    const external = createMemo(() => {
-      const current = form()
-
-      return current?.kind === "external" ? current : undefined
+    const [formStore, setFormStore] = createStore<{
+      value: Record<string, string>
+      index: number
+      customOn: boolean
+      customText: string
+    }>({
+      value: Object.fromEntries(
+        (controller.currentMethod()?.form ?? []).flatMap((field) =>
+          field.type === "string" && field.key in defaults && field.default !== undefined
+            ? [[field.key, field.default]]
+            : [],
+        ),
+      ),
+      index: 0,
+      customOn: false,
+      customText: "",
     })
 
-    const multiselect = createMemo(() => {
-      const current = form()
+    const fields = createMemo<StringForm[]>(() => {
+      const value = controller.currentMethod()
 
-      return current?.kind === "multiselect" ? current : undefined
+      return (value?.form ?? []).flatMap((field) => (field.type === "string" && !field.hidden ? [field] : []))
     })
 
-    const choice = createMemo(() => {
-      const current = form()
+    const matches = (field: StringForm, value: Record<string, string>) => {
+      return (field.when ?? []).every((condition) => {
+        const actual = value[condition.key]
 
-      return current?.kind === "choice" ? current : undefined
-    })
+        if (actual === undefined) return false
 
-    const text = createMemo(() => {
-      const current = form()
-
-      return current?.kind === "text" ? current : undefined
-    })
-
-    const error = () => {
-      const current = form()
-      const value = current?.kind === "choice" || current?.kind === "text" ? current.error : undefined
-
-      if (value === "required") return language.t("provider.connect.form.required")
-
-      if (value === "number") return language.t("provider.connect.form.number")
+        return condition.op === "eq" ? actual === condition.value : actual !== condition.value
+      })
     }
 
-    function FormError() {
-      return (
-        <Show when={error()}>
-          {(message) => (
-            <div role="alert" class="text-xs text-v2-state-fg-danger">
-              {message()}
-            </div>
-          )}
-        </Show>
-      )
-    }
+    const current = createMemo(() => {
+      const all = fields()
+      const index = all.findIndex((field, index) => index >= formStore.index && matches(field, formStore.value))
 
-    const issue = (value: Extract<ProviderFormView, { kind: "multiselect" }>) => {
-      if (value.issue === "select-one") return language.t("provider.connect.form.selectOne")
+      if (index === -1) return undefined
 
-      if (value.issue === "min-items")
-        return language.t("provider.connect.form.minItems", { count: value.field.minItems ?? 0 })
+      return {
+        index,
+        field: all[index],
+      }
+    })
 
-      if (value.issue === "max-items")
-        return language.t("provider.connect.form.maxItems", { count: value.field.maxItems ?? 0 })
-    }
+    // Visible defaults prefill the field but enter the answer only once that field is answered,
+    // because the server rejects values for fields whose conditions are not met.
+    const answer = (field: StringForm) => formStore.value[field.key] ?? field.default
 
-    const optionRows = (field: Extract<FormField, { type: "boolean" | "string" | "multiselect" }>) => {
-      if (field.type === "boolean") {
-        const rows = [
-          { value: "true", label: language.t("provider.connect.form.yes"), description: undefined },
-          { value: "false", label: language.t("provider.connect.form.no"), description: undefined },
-        ]
+    const valid = createMemo(() => {
+      const item = current()
 
-        return field.default === false ? rows.toReversed() : rows
+      if (!item || (item.field.options && !item.field.custom)) return false
+
+      if (!item.field.required) return true
+
+      return (answer(item.field) ?? "").trim().length > 0
+    })
+
+    async function next(index: number, value: Record<string, string>) {
+      const selected = controller.methodIndex()
+
+      if (selected === undefined) return
+      const next = fields().findIndex((field, i) => i > index && matches(field, value))
+
+      if (next !== -1) {
+        setFormStore({ index: next, customOn: false, customText: "" })
+
+        return
       }
 
-      return (field.options ?? []).map((option) => ({
-        value: option.value,
-        label: option.label,
-        description: option.description,
-      }))
+      await controller.auth.select(selected, value)
+    }
+
+    async function handleSubmit(e: SubmitEvent) {
+      e.preventDefault()
+      const item = current()
+
+      if (!item || !valid()) return
+      const value = answer(item.field)
+
+      if (value !== undefined) setFormStore("value", item.field.key, value)
+      await next(item.index, formStore.value)
+    }
+
+    const item = () => current()
+
+    const text = createMemo(() => {
+      const field = item()?.field
+
+      if (!field || field.options) return undefined
+
+      return field
+    })
+
+    const select = createMemo(() => {
+      const field = item()?.field
+
+      if (!field?.options) return undefined
+
+      return field
+    })
+
+    const custom = () => {
+      const field = select()
+
+      if (!field?.custom) return false
+      const value = answer(field)
+
+      return formStore.customOn || (value !== undefined && !field.options?.some((option) => option.value === value))
     }
 
     return (
-      // Keyed by step, so each step mounts fresh inputs that take focus.
-      <Show when={form()?.key} keyed>
-        <div data-component="provider-connect-form" class="flex flex-col items-start gap-2 px-2 pt-2">
-          <Show when={!text()}>
-            <div class="flex w-full flex-col gap-1">
-              <div class="text-[13px] font-[530] leading-5 tracking-[-0.04px] text-v2-text-text-base">
-                {form()?.title}
-              </div>
-              <Show when={form()?.description}>
-                {(description) => (
-                  <div class="text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
-                    {description()}
-                  </div>
-                )}
-              </Show>
-            </div>
-          </Show>
-          <Switch>
-            <Match when={external()}>
-              {(step) => (
-                <div class="flex w-full flex-col gap-5 pt-3">
-                  <Show when={step().browserFailed}>
-                    <div class="flex w-full flex-col gap-2">
-                      <div role="alert" class="text-xs text-v2-state-fg-danger">
-                        {language.t("provider.connect.form.browserFailed")}
-                      </div>
-                      <TextInput
-                        class="!w-full"
-                        appearance="large"
-                        aria-label={step().title}
-                        value={step().url}
-                        readOnly
-                        showCopyButton
-                        onCopyClick={() => void copyText(step().url)}
-                        spellcheck={false}
-                        classList={{ "[&_input]:font-mono": true }}
-                      />
-                    </div>
-                  </Show>
-                  <StepActions>
-                    <Button
-                      variant="ghost"
-                      disabled={step().opening}
-                      aria-busy={step().opening}
-                      onClick={() => send({ type: "external.open" })}
-                    >
-                      {language.t("provider.connect.form.open")}
-                    </Button>
-                    <Button
-                      variant="submit"
-                      disabled={!step().canFinish}
-                      onClick={() => send({ type: "step.submitted" })}
-                    >
-                      {language.t("provider.connect.form.finished")}
-                    </Button>
-                  </StepActions>
-                </div>
-              )}
-            </Match>
-            <Match when={multiselect()}>
-              {(step) => {
-                const options = () => optionRows(step().field)
+      <form onSubmit={handleSubmit} class="flex flex-col items-start gap-4 px-3">
+        <Switch>
+          <Match when={item()?.field.options === undefined}>
+            <TextField
+              type="text"
+              label={text()?.title ?? ""}
+              placeholder={text()?.placeholder}
+              value={text() ? (answer(text()!) ?? "") : ""}
+              onChange={(value) => {
+                const field = text()
 
-                return (
-                  <div class="flex w-full flex-col gap-5">
-                    <div class="flex flex-col gap-2">
-                      <For
-                        each={[
-                          ...options(),
-                          ...step()
-                            .picked.filter((item) => !options().some((option) => option.value === item))
-                            .map((value) => ({ value, label: value, description: undefined })),
-                        ]}
-                      >
-                        {(option) => (
-                          <Checkbox
-                            checked={step().picked.includes(option.value)}
-                            description={option.description}
-                            onChange={(checked: boolean) =>
-                              send({ type: "option.toggled", value: option.value, checked })
-                            }
-                          >
-                            {option.label}
-                          </Checkbox>
-                        )}
-                      </For>
-                    </div>
-                    <Show when={step().field.custom}>
-                      <form
-                        class="flex w-full items-center gap-2"
-                        onSubmit={(event) => {
-                          event.preventDefault()
-                          send({ type: "custom.item.added" })
-                        }}
-                      >
-                        <TextInput
-                          class="min-w-0 flex-1"
-                          appearance="large"
-                          placeholder={language.t("ui.question.custom.placeholder")}
-                          aria-label={language.t("ui.messagePart.option.typeOwnAnswer")}
-                          value={step().customText}
-                          onInput={(event) => send({ type: "custom.text.changed", value: event.currentTarget.value })}
-                        />
-                        <Button type="submit" variant="neutral" size="large">
-                          {language.t("provider.connect.form.add")}
-                        </Button>
-                      </form>
-                    </Show>
-                    <Show when={issue(step())}>
-                      {(message) => <div class="text-xs text-v2-text-text-muted">{message()}</div>}
-                    </Show>
-                    <StepActions>
-                      <Button
-                        variant="submit"
-                        disabled={!step().canContinue}
-                        onClick={() => send({ type: "step.submitted" })}
-                      >
-                        {language.t("common.continue")}
-                      </Button>
-                    </StepActions>
-                  </div>
-                )
+                if (!field) return
+                setFormStore("value", field.key, value)
               }}
-            </Match>
-            <Match when={choice()}>
-              {(step) => (
-                <div class="flex w-full flex-col gap-5">
+            />
+            <Button class="w-auto" type="submit" size="large" variant="contrast" disabled={!valid()}>
+              {language.t("common.continue")}
+            </Button>
+          </Match>
+          <Match when={select()?.custom && select()}>
+            {(field) => (
+              <>
+                <div class="w-full flex flex-col gap-3">
+                  <div class="text-14-regular text-text-base">{field().title}</div>
                   <RadioGroup
-                    label={step().title}
+                    label={field().title}
                     hideLabel
-                    value={step().selected}
-                    onChange={(value) => send({ type: "choice.selected", value })}
+                    description={field().description}
+                    value={
+                      custom()
+                        ? "custom"
+                        : String(field().options?.findIndex((option) => option.value === answer(field())))
+                    }
+                    onChange={(value) => {
+                      const option = field().options?.[Number(value)]
+
+                      if (option) {
+                        if (custom()) setFormStore("customText", answer(field()) ?? "")
+                        setFormStore("customOn", false)
+                        setFormStore("value", field().key, option.value)
+
+                        return
+                      }
+
+                      setFormStore("customOn", true)
+                      setFormStore("value", field().key, formStore.customText)
+                    }}
                   >
-                    <For each={optionRows(step().field)}>
-                      {(option) => (
-                        <RadioItem value={option.value} label={option.label} description={option.description} />
+                    <For each={field().options}>
+                      {(option, index) => (
+                        <RadioItem value={String(index())} label={option.label} description={option.description} />
                       )}
                     </For>
-                    <Show when={step().custom}>
-                      <RadioItem value="custom" label={language.t("ui.messagePart.option.typeOwnAnswer")} />
-                      <Show when={step().selected === "custom"}>
-                        <div class="pl-6">
-                          <TextInput
-                            ref={(input: HTMLInputElement) => queueMicrotask(() => input.focus())}
-                            class="!w-full"
-                            appearance="large"
-                            aria-label={language.t("ui.messagePart.option.typeOwnAnswer")}
-                            placeholder={step().placeholder ?? language.t("ui.question.custom.placeholder")}
-                            value={step().customText}
-                            onInput={(event) => send({ type: "custom.text.changed", value: event.currentTarget.value })}
-                          />
-                        </div>
-                      </Show>
+                    <RadioItem value="custom" label={language.t("ui.messagePart.option.typeOwnAnswer")} />
+                    <Show when={custom()}>
+                      <div class="pl-6">
+                        <TextField
+                          ref={(input: HTMLInputElement) => queueMicrotask(() => input.focus())}
+                          type="text"
+                          label={language.t("ui.messagePart.option.typeOwnAnswer")}
+                          hideLabel
+                          placeholder={field().placeholder ?? language.t("ui.question.custom.placeholder")}
+                          value={answer(field()) ?? ""}
+                          onChange={(value) => setFormStore("value", field().key, value)}
+                        />
+                      </div>
                     </Show>
                   </RadioGroup>
-                  <FormError />
-                  <StepActions>
-                    <Show when={step().canSkip}>
-                      <Button variant="ghost" onClick={() => send({ type: "step.skipped" })}>
-                        {language.t("provider.connect.form.skip")}
-                      </Button>
-                    </Show>
-                    <Button
-                      variant="submit"
-                      disabled={!step().canContinue}
-                      onClick={() => send({ type: "step.submitted" })}
-                    >
-                      {language.t("common.continue")}
-                    </Button>
-                  </StepActions>
                 </div>
-              )}
-            </Match>
-            <Match when={text()}>
-              {(step) => (
-                <form
-                  onSubmit={(event) => {
-                    event.preventDefault()
-                    send({ type: "step.submitted" })
+                <Button class="w-auto" type="submit" size="large" variant="contrast" disabled={!valid()}>
+                  {language.t("common.continue")}
+                </Button>
+              </>
+            )}
+          </Match>
+          <Match when={item()?.field.options !== undefined}>
+            <div class="w-full flex flex-col gap-1.5">
+              <div class="text-14-regular text-text-base">{select()?.title}</div>
+              <div>
+                <List
+                  class="px-3"
+                  items={select()?.options ?? []}
+                  key={(x) => x.value}
+                  current={select()?.options?.find((x) => x.value === answer(select()!))}
+                  onSelect={(value) => {
+                    if (!value) return
+                    const field = select()
+
+                    if (!field) return
+
+                    const nextValue = {
+                      ...formStore.value,
+                      [field.key]: value.value,
+                    }
+
+                    setFormStore("value", field.key, value.value)
+                    void next(item()!.index, nextValue)
                   }}
-                  class="flex w-full flex-col items-start gap-5"
                 >
-                  <Field invalid={step().error !== undefined}>
-                    <Field.Label>{step().title}</Field.Label>
-                    <Show when={step().description}>
-                      {(description) => (
-                        <Field.Prefix class="!-mt-1 !text-[13px] !leading-5 !tracking-[-0.04px]">
-                          {description()}
-                        </Field.Prefix>
-                      )}
-                    </Show>
-                    <TextInput
-                      ref={(input: HTMLInputElement) => queueMicrotask(() => input.focus({ preventScroll: true }))}
-                      class="!w-full"
-                      appearance="large"
-                      type="text"
-                      inputMode={step().numeric ? "decimal" : undefined}
-                      placeholder={step().placeholder}
-                      value={step().text}
-                      invalid={step().error !== undefined}
-                      autocomplete="off"
-                      spellcheck={false}
-                      onInput={(event) => send({ type: "text.changed", value: event.currentTarget.value })}
-                    />
-                    <FormError />
-                  </Field>
-                  <StepActions>
-                    <Button type="submit" variant="submit">
-                      {language.t("common.continue")}
-                    </Button>
-                  </StepActions>
-                </form>
-              )}
-            </Match>
-          </Switch>
-        </div>
-      </Show>
+                  {(option) => (
+                    <div class="w-full flex items-center gap-x-2">
+                      <div class="w-4 h-2 rounded-[1px] bg-input-base shadow-xs-border-base flex items-center justify-center">
+                        <div class="w-2.5 h-0.5 ml-0 bg-icon-strong-base hidden" data-slot="list-item-extra-icon" />
+                      </div>
+                      <span>{option.label}</span>
+                      <span class="text-14-regular text-text-weak">{option.description}</span>
+                    </div>
+                  )}
+                </List>
+              </div>
+            </div>
+          </Match>
+        </Switch>
+      </form>
     )
   }
+
+  function goBack() {
+    if (
+      props.accounts &&
+      state.adding &&
+      accounts().length > 0 &&
+      (state.direct || controller.methodIndex() === undefined)
+    ) {
+      controller.auth.reset()
+      setState({ adding: false, direct: false })
+
+      return
+    }
+
+    if ((isConsole || controller.methods().length > 1) && controller.methodIndex() !== undefined) {
+      controller.auth.reset()
+
+      return
+    }
+
+    props.onBack()
+  }
+
+  props.setBack(goBack)
 
   function MethodSelection() {
     return (
-      <div class="flex flex-col">
-        <p class="px-2 pb-3 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
-          {language.t("provider.connect.methods.description", { provider: name() })}
-        </p>
-        <For each={connect().methods}>
-          {(item, index) => (
-            <button
-              type="button"
-              data-action="provider-connect-method"
-              class="group flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] leading-5 tracking-[-0.04px] hover:bg-v2-overlay-simple-overlay-hover focus-visible:-outline-offset-2"
-              onClick={() => props.controller.input({ type: "method.selected", index: index() })}
-            >
-              <Icon name={METHOD_ICON[item.type]} class="shrink-0 text-v2-icon-icon-muted" />
-              <span class="min-w-0 flex-1 truncate font-[530] text-v2-text-text-base">
-                {methodLabel(language, item)}
-              </span>
-              <Icon
-                name="chevron-right"
-                class="shrink-0 text-v2-icon-icon-muted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100"
-              />
-            </button>
-          )}
-        </For>
-      </div>
-    )
-  }
+      <div class="flex flex-col gap-2">
+        <div class="px-3 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
+          {language.t("provider.connect.selectMethod", { provider: provider().name })}
+        </div>
+        <div class="flex flex-col">
+          <For each={controller.methods()}>
+            {(item, index) => {
+              const details = () => methodDetails(item)
 
-  function CommandView() {
-    return (
-      <div class={STEP_CLASS}>
-        <Show when={connect().commandOutput.trim()}>
-          {(output) => (
-            <pre
-              data-component="provider-connect-command-output"
-              class="max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-v2-background-bg-layer-03 px-3 py-2 font-mono text-[12px] leading-[18px] text-v2-text-text-base"
-            >
-              {output()}
-            </pre>
-          )}
-        </Show>
-        <StepActions>
-          <WaitingButton>{language.t("provider.connect.command.waiting")}</WaitingButton>
-        </StepActions>
+              return (
+                <button
+                  type="button"
+                  class="group flex h-9 w-full items-center gap-2 rounded-md px-3 text-left text-[13px] leading-5 tracking-[-0.04px] hover:bg-v2-overlay-simple-overlay-hover focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:outline-none"
+                  onClick={() => void controller.auth.select(index())}
+                >
+                  <span class="flex h-2 w-4 shrink-0 items-center justify-center rounded-[1px] bg-v2-background-bg-base shadow-[var(--v2-elevation-button-neutral)]">
+                    <span class="hidden h-0.5 w-2.5 bg-v2-icon-icon-base group-hover:block group-focus-visible:block" />
+                  </span>
+                  <span class="font-[530] text-v2-text-text-base">{details().label}</span>
+                  <Show when={details().hint}>
+                    {(hint) => <span class="font-[440] text-v2-text-text-muted">{hint()}</span>}
+                  </Show>
+                </button>
+              )
+            }}
+          </For>
+        </div>
       </div>
     )
   }
@@ -885,434 +972,371 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
   function StatusRow(input: { children: JSX.Element }) {
     return (
       <div class="flex items-center gap-2 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
-        <Loader class="size-4 shrink-0 text-v2-icon-icon-muted" />
+        <Spinner class="size-4 shrink-0 text-v2-icon-icon-muted" />
         <span>{input.children}</span>
-      </div>
-    )
-  }
-
-  function ErrorLine(input: { children: JSX.Element }) {
-    return (
-      <div class="flex items-start gap-2 text-v2-text-text-base">
-        <Icon name="circle-ban-sign" class="mt-0.5 shrink-0 text-v2-state-fg-danger" />
-        <span role="alert">{input.children}</span>
       </div>
     )
   }
 
   function ErrorRow() {
     return (
-      <div class={STEP_CLASS}>
-        <ErrorLine>
-          {isConsole ? connect().error : language.t("provider.connect.status.failed", { error: connect().error ?? "" })}
-        </ErrorLine>
-        <StepActions>
-          <Button variant="submit" onClick={() => props.controller.input({ type: "retry" })}>
-            {language.t(isConsole ? "provider.connect.console.retry" : "common.retry")}
-          </Button>
-        </StepActions>
-      </div>
-    )
-  }
-
-  const entryError = () => {
-    const error = connect().entryError
-
-    if (error?.type === "rejected") return error.message
-
-    if (!error) return
-
-    return language.t(
-      connect().screen === "code" ? "provider.connect.oauth.code.required" : "provider.connect.apiKey.required",
-    )
-  }
-
-  const submitEntry = (event: SubmitEvent, name: string) => {
-    event.preventDefault()
-
-    if (!(event.currentTarget instanceof HTMLFormElement)) return
-    const value = new FormData(event.currentTarget).get(name)
-    props.controller.input({ type: "entry.submitted", value: value instanceof File || value === null ? "" : value })
-  }
-
-  function EntryField(input: {
-    name: string
-    label: string
-    placeholder: string
-    ref: (el: HTMLInputElement) => void
-  }) {
-    const errorID = createUniqueId()
-
-    return (
-      <div class="flex w-full flex-col gap-2">
-        <label class="flex w-full flex-col gap-2 font-[530] leading-4 text-v2-text-text-base">
-          {input.label}
-          <TextInput
-            ref={input.ref}
-            class="!w-full"
-            appearance="large"
-            name={input.name}
-            data-input={input.name === "apiKey" ? "provider-api-key" : undefined}
-            placeholder={input.placeholder}
-            readOnly={connect().submitting}
-            invalid={entryError() !== undefined}
-            aria-describedby={entryError() ? errorID : undefined}
-            autocomplete="off"
-            spellcheck={false}
-          />
-        </label>
-        <Show when={entryError()}>
-          {(error) => (
-            <div id={errorID} role="alert" class="text-xs text-v2-state-fg-danger">
-              {error()}
-            </div>
-          )}
-        </Show>
+      <div class="flex flex-col items-start" classList={{ "gap-3": !isConsole, "gap-4": isConsole }}>
+        <div class="flex items-start gap-2 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-base">
+          <Icon name="circle-ban-sign" size="small" class="mt-0.5 shrink-0 text-v2-state-fg-danger" />
+          <span role="alert">
+            {isConsole
+              ? controller.auth.error()
+              : language.t("provider.connect.status.failed", { error: controller.auth.error() ?? "" })}
+          </span>
+        </div>
+        <Button variant={isConsole ? undefined : "neutral"} onClick={() => void controller.auth.retry()}>
+          {language.t(isConsole ? "provider.connect.console.retry" : "common.retry")}
+        </Button>
       </div>
     )
   }
 
   function ApiAuthView() {
     let apiKey: HTMLInputElement | undefined
+    const errorID = createUniqueId()
+
+    const [formStore, setFormStore] = createStore<{
+      value: string
+      error?: string
+    }>({
+      value: "",
+    })
 
     onMount(() => {
       apiKey?.focus({ preventScroll: true })
     })
 
+    async function handleSubmit(e: SubmitEvent) {
+      e.preventDefault()
+
+      if (!(e.currentTarget instanceof HTMLFormElement)) return
+      const value = new FormData(e.currentTarget).get("apiKey")
+      const key = value instanceof File || value === null ? "" : value
+
+      if (!key.trim()) {
+        setFormStore("error", language.t("provider.connect.apiKey.required"))
+
+        return
+      }
+
+      setFormStore("error", undefined)
+      await controller.auth.connectKey(key)
+    }
+
     return (
-      <form onSubmit={(event) => submitEntry(event, "apiKey")} class={STEP_CLASS}>
+      <div
+        class="flex flex-col gap-5 px-3 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted"
+        classList={{ "pb-1": isConsole }}
+      >
         <p>
           {isConsole
             ? language.t("provider.connect.console.serviceKeyDescription")
-            : language.t("provider.connect.apiKey.description", { provider: name() })}
+            : language.t("provider.connect.apiKey.description", { provider: provider().name })}
         </p>
-        <EntryField
-          name="apiKey"
-          label={language.t("provider.connect.apiKey.label", { provider: name() })}
-          placeholder={language.t("provider.connect.apiKey.placeholder")}
-          ref={(el) => (apiKey = el)}
-        />
-        <StepActions>
+        <form onSubmit={handleSubmit} class="flex flex-col items-start gap-5 self-stretch">
+          <label class="flex w-full flex-col gap-2 font-[530] leading-4 text-v2-text-text-base">
+            {language.t("provider.connect.apiKey.label", { provider: provider().name })}
+            <TextInput
+              ref={apiKey}
+              class="!w-full"
+              name="apiKey"
+              data-input="provider-api-key"
+              placeholder={language.t("provider.connect.apiKey.placeholder")}
+              value={formStore.value}
+              invalid={formStore.error !== undefined}
+              aria-describedby={formStore.error ? errorID : undefined}
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(event) => setFormStore("value", event.currentTarget.value)}
+            />
+          </label>
+          <Show when={formStore.error}>
+            {(error) => (
+              <div id={errorID} role="alert" class="-mt-4 text-xs text-v2-state-fg-danger">
+                {error()}
+              </div>
+            )}
+          </Show>
           <Button
             type="submit"
-            variant="submit"
+            variant="contrast"
+            class={isConsole ? "!px-3" : undefined}
             data-action="provider-connect-submit"
-            disabled={connect().submitting}
-            aria-busy={connect().submitting}
           >
             {language.t("common.continue")}
           </Button>
-        </StepActions>
-      </form>
+        </form>
+      </div>
     )
   }
 
   function OAuthCodeView() {
     let codeInput: HTMLInputElement | undefined
+    const errorID = createUniqueId()
+
+    const [formStore, setFormStore] = createStore<{
+      value: string
+      error?: string
+    }>({
+      value: "",
+    })
 
     onMount(() => {
       codeInput?.focus({ preventScroll: true })
     })
 
+    async function handleSubmit(e: SubmitEvent) {
+      e.preventDefault()
+
+      if (!(e.currentTarget instanceof HTMLFormElement)) return
+      const value = new FormData(e.currentTarget).get("code")
+      const code = value instanceof File || value === null ? "" : value
+
+      if (!code.trim()) {
+        setFormStore("error", language.t("provider.connect.oauth.code.required"))
+
+        return
+      }
+
+      setFormStore("error", undefined)
+      setFormStore("error", await controller.auth.completeCode(code))
+    }
+
     return (
-      <form onSubmit={(event) => submitEntry(event, "code")} class={STEP_CLASS}>
-        <p>{language.t("provider.connect.oauth.code.description", { provider: name() })}</p>
-        <EntryField
-          name="code"
-          label={language.t("provider.connect.oauth.code.label", { method: connect().method?.label ?? "" })}
-          placeholder={language.t("provider.connect.oauth.code.placeholder")}
-          ref={(el) => (codeInput = el)}
-        />
-        <StepActions>
-          <Button variant="ghost" onClick={() => props.controller.input({ type: "browser.open" })}>
-            {language.t("provider.connect.oauth.openBrowser")}
-          </Button>
-          <Button type="submit" variant="submit" disabled={connect().submitting} aria-busy={connect().submitting}>
+      <div class="flex flex-col gap-5 px-3 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
+        <div>{language.t("provider.connect.oauth.code.description", { provider: provider().name })}</div>
+        <Button variant="neutral" icon="arrow-up-right" onClick={() => void controller.auth.open()}>
+          {language.t("provider.connect.oauth.openBrowser")}
+        </Button>
+        <form onSubmit={handleSubmit} class="flex flex-col items-start gap-5 self-stretch">
+          <label class="flex w-full flex-col gap-2 font-[530] leading-4 text-v2-text-text-base">
+            {language.t("provider.connect.oauth.code.label", { method: controller.currentMethod()?.label ?? "" })}
+            <TextInput
+              ref={codeInput}
+              class="!w-full"
+              name="code"
+              placeholder={language.t("provider.connect.oauth.code.placeholder")}
+              value={formStore.value}
+              invalid={formStore.error !== undefined}
+              aria-describedby={formStore.error ? errorID : undefined}
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(event) => setFormStore("value", event.currentTarget.value)}
+            />
+          </label>
+          <Show when={formStore.error}>
+            {(error) => (
+              <div id={errorID} role="alert" class="-mt-4 text-xs text-v2-state-fg-danger">
+                {error()}
+              </div>
+            )}
+          </Show>
+          <Button type="submit" variant="contrast">
             {language.t("common.continue")}
           </Button>
-        </StepActions>
-      </form>
+        </form>
+      </div>
     )
   }
 
   function OAuthAutoView() {
-    const pasteOpen = () => connect().paste?.open ?? onRemote
-    // Stays up while the URL is being sent; once the server takes it, the sign-in is back to waiting.
-    const pasteSendable = () => !connect().paste?.locked || connect().paste?.submitting
-
     return (
-      <div class={STEP_CLASS}>
-        <p>{language.t("provider.connect.oauth.auto.description", { provider: name() })}</p>
-        <Show when={code()}>
-          {(value) => (
-            <label class="flex w-full flex-col gap-2 font-[530] leading-4 text-v2-text-text-base">
-              {language.t("provider.connect.oauth.auto.confirmationCode")}
-              <TextInput
-                class="!w-full"
-                appearance="large"
-                value={value()}
-                readOnly
-                showCopyButton
-                onCopyClick={() => void copyText(value())}
-                spellcheck={false}
-                classList={{ "[&_input]:font-mono": true }}
-              />
-            </label>
-          )}
-        </Show>
-        <Show when={connect().browserFailed}>
-          <ErrorLine>{language.t("provider.connect.oauth.browserFailed")}</ErrorLine>
-        </Show>
-        <Show when={connect().paste}>
-          {(paste) => (
-            <div class="flex flex-col self-stretch border-y border-v2-border-border-muted">
-              <button
-                type="button"
-                aria-expanded={pasteOpen()}
-                class="flex h-12 items-center gap-1.5 rounded-md text-start font-[440] text-v2-text-text-base focus-visible:-outline-offset-2"
-                onClick={() => props.controller.input({ type: "paste.toggled", open: !pasteOpen() })}
-              >
-                <Icon
-                  name="chevron-right"
-                  class="shrink-0 text-v2-icon-icon-muted transition-transform"
-                  classList={{ "rotate-90": pasteOpen() }}
-                />
-                {language.t("provider.connect.oauth.paste.toggle")}
-              </button>
-              <Show when={pasteOpen()}>
-                <div class="flex flex-col gap-4 pb-5">
-                  <p class="-mt-2">{language.t("provider.connect.oauth.paste.description")}</p>
-                  <RedirectPasteForm
-                    hideSubmit
-                    value={paste().value}
-                    error={paste().error}
-                    locked={paste().locked}
-                    submitting={paste().submitting}
-                    autofocus={paste().open === true}
-                    onInput={(value) => props.controller.input({ type: "paste.changed", value })}
-                    onSubmit={() => props.controller.input({ type: "paste.submitted" })}
-                  />
-                </div>
-              </Show>
-            </div>
-          )}
-        </Show>
-        <StepActions>
-          <Button variant="ghost" onClick={() => props.controller.input({ type: "browser.open" })}>
+      <div class="flex flex-col gap-5 px-3 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
+        <div>{language.t("provider.connect.oauth.auto.description", { provider: provider().name })}</div>
+        <StatusRow>{language.t("provider.connect.status.waiting")}</StatusRow>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button variant="neutral" icon="arrow-up-right" onClick={() => void controller.auth.open()}>
             {language.t("provider.connect.oauth.openBrowser")}
           </Button>
-          <Show
-            when={pasteOpen() && connect().paste?.value.trim() && pasteSendable()}
-            fallback={<WaitingButton>{language.t("provider.connect.status.waiting")}</WaitingButton>}
-          >
-            <Button
-              variant="submit"
-              disabled={connect().paste?.locked}
-              aria-busy={connect().paste?.submitting}
-              onClick={() => props.controller.input({ type: "paste.submitted" })}
-            >
-              {language.t("common.continue")}
-            </Button>
-          </Show>
-        </StepActions>
+        </div>
+        <Show when={code()}>
+          {(value) => (
+            <TextField
+              label={language.t("provider.connect.oauth.auto.confirmationCode")}
+              description={language.t("provider.connect.oauth.auto.confirmationCode.description")}
+              class="font-mono"
+              value={value()}
+              readOnly
+              copyable
+            />
+          )}
+        </Show>
       </div>
     )
   }
 
-  function AccountsView(input: { body: Extract<ProviderDialogBody, { kind: "accounts" }> }) {
-    const action = () => input.body.action
+  const addAccount = () => {
+    setState({ adding: true, direct: false, confirming: undefined })
 
-    const marked = (type: "confirming" | "renaming", id: string) => {
-      const current = action()
+    // Go signs in through the Console, which would add a Console account, so Go adds a key instead.
+    const index =
+      props.provider === "opencode-go" ? keyIndex() : !isConsole && controller.methods().length === 1 ? 0 : -1
 
-      return current.type === type && current.accountID === id
-    }
+    if (index === -1) return
+    setState("direct", true)
+    void controller.auth.select(index)
+  }
 
+  const activateAccount = async (account: ProviderAccount) => {
+    if (activeAccount() === account.id || state.switching) return
+    setState({ switching: account.id, activating: account.id, confirming: undefined })
+    await accountActions.activate({ integrationID: props.provider, provider: provider().name, account })
+    setState({ switching: undefined, activating: undefined })
+  }
+
+  const removeAccount = async (account: ProviderAccount) => {
+    setState({ switching: account.id, confirming: undefined })
+    await accountActions.remove({
+      integrationID: props.provider,
+      provider: provider().name,
+      account,
+      final: accounts().length === 1,
+    })
+    setState("switching", undefined)
+  }
+
+  function AccountsView() {
     return (
-      <div data-component="provider-accounts" class="flex flex-col gap-0.5">
-        <div
-          role="radiogroup"
-          aria-label={language.t("dialog.provider.accounts.connected")}
-          class="flex flex-col gap-0.5"
-        >
-          <For each={props.controller.accounts()}>
-            {(account) => (
-              <Show
-                when={!marked("confirming", account.id)}
-                fallback={
-                  <div class="flex min-h-8 items-center gap-1.5 rounded-md ps-[30px] pe-1 text-[13px] leading-5 tracking-[-0.04px]">
-                    <span role="alert" class="min-w-0 flex-1 truncate font-[440] text-v2-text-text-base">
-                      {language.t("dialog.provider.accounts.removeConfirm", { account: account.label })}
-                    </span>
-                    <Button
-                      variant="ghost-muted"
-                      onClick={() => props.controller.dispatch({ type: "account.remove.cancelled" })}
-                    >
-                      {language.t("common.cancel")}
-                    </Button>
-                    <Button
-                      variant="neutral"
-                      onClick={() =>
-                        props.controller.dispatch({ type: "account.remove.confirmed", accountID: account.id })
+      <div data-component="provider-accounts" class="flex flex-col gap-3">
+        <section class="flex flex-col">
+          <div class="px-3 pb-2 text-[13px] font-[440] leading-text-compact tracking-[-0.04px] text-v2-text-text-muted">
+            {language.t("dialog.provider.accounts.connected")}
+          </div>
+          <div role="radiogroup" aria-label={language.t("dialog.provider.accounts.connected")} class="flex flex-col">
+            <For each={accounts()}>
+              {(account) => (
+                <Show
+                  when={state.confirming !== account.id}
+                  fallback={
+                    <div class="flex min-h-9 items-center gap-2 rounded-md px-3 text-[13px] leading-5 tracking-[-0.04px]">
+                      <span role="alert" class="min-w-0 flex-1 truncate font-[440] text-v2-text-text-base">
+                        {language.t("dialog.provider.accounts.removeConfirm", { account: account.label })}
+                      </span>
+                      <Button variant="ghost-muted" onClick={() => setState("confirming", undefined)}>
+                        {language.t("common.cancel")}
+                      </Button>
+                      <Button variant="neutral" onClick={() => void removeAccount(account)}>
+                        {language.t("dialog.provider.accounts.remove")}
+                      </Button>
+                    </div>
+                  }
+                >
+                  <div class="group relative flex min-h-9 items-center rounded-md hover:bg-v2-overlay-simple-overlay-hover focus-within:bg-v2-overlay-simple-overlay-hover">
+                    <Show
+                      when={state.renaming !== account.id}
+                      fallback={
+                        <div class="flex min-h-9 min-w-0 flex-1 items-center px-3">
+                          <AccountNameInput
+                            value={account.label}
+                            class="-ms-1 max-w-full text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-base"
+                            onSave={(label) => accountActions.rename(account, label)}
+                            onClose={() => setState("renaming", undefined)}
+                          />
+                        </div>
                       }
                     >
-                      {language.t("dialog.provider.accounts.remove")}
-                    </Button>
-                  </div>
-                }
-              >
-                <div class="group relative flex min-h-8 items-center rounded-md hover:bg-v2-overlay-simple-overlay-hover focus-within:bg-v2-overlay-simple-overlay-hover has-[[data-expanded]]:bg-v2-overlay-simple-overlay-hover">
-                  <Show
-                    when={!marked("renaming", account.id)}
-                    fallback={
-                      <div class="flex min-h-8 min-w-0 flex-1 items-center ps-[30px] pe-2">
-                        <AccountNameInput
-                          value={account.label}
-                          class="-ms-1 max-w-full text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-base"
-                          onSave={(label) => props.controller.rename(account, label)}
-                          onClose={() => props.controller.dispatch({ type: "account.rename.closed" })}
-                        />
-                      </div>
-                    }
-                  >
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={input.body.activeID === account.id}
-                      class="flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md ps-2 pe-2 text-start text-[13px] leading-5 tracking-[-0.04px] focus-visible:-outline-offset-2"
-                      disabled={input.body.busy}
-                      onClick={() => props.controller.chooseAccount(account)}
-                    >
-                      <span class="flex size-4 shrink-0 items-center justify-center">
-                        <Show when={input.body.activeID === account.id}>
-                          <Icon name="check" class="text-v2-icon-icon-base" />
-                        </Show>
-                      </span>
-                      <span class="min-w-0 truncate font-[440] text-v2-text-text-base">{account.label}</span>
-                      <Show when={account.status}>
-                        {(status) => (
-                          <span
-                            data-slot="provider-account-status"
-                            title={status().message}
-                            class="ms-auto shrink-0 font-[440] text-[var(--v2-state-fg-warning)]"
-                          >
-                            {language.t("dialog.provider.needsSignIn")}
-                          </span>
-                        )}
-                      </Show>
-                    </button>
-                  </Show>
-                  <div class="hover-reveal flex shrink-0 items-center pe-1 group-hover:opacity-100 focus-within:opacity-100 has-[[data-expanded]]:opacity-100">
-                    <Menu gutter={4} modal={false} placement="bottom-end">
-                      <Menu.Trigger
-                        as={IconButton}
-                        variant="ghost-muted"
-                        size="small"
-                        icon={<Icon name="outline-dots" />}
-                        disabled={input.body.busy}
-                        aria-label={language.t("dialog.provider.accounts.options", { account: account.label })}
-                      />
-                      {/* The modal dialog aria-hides anything added outside it, this portal included, a frame
-                            after it opens. Kobalte leaves a node marked as a top layer visible. */}
-                      <Menu.Portal
-                        ref={(el) => {
-                          el.dataset.reactAriaTopLayer = "true"
-                        }}
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={activeAccount() === account.id}
+                        class="flex min-h-9 min-w-0 flex-1 items-center gap-2 px-3 text-left text-[13px] leading-5 tracking-[-0.04px] focus-visible:outline-none"
+                        disabled={state.switching !== undefined}
+                        onClick={() => void activateAccount(account)}
                       >
-                        <Menu.Content
-                          onCloseAutoFocus={(event) => action().type === "renaming" && event.preventDefault()}
+                        <span class="min-w-0 truncate font-[440] text-v2-text-text-base">{account.label}</span>
+                        <Show when={activeAccount() === account.id}>
+                          <Icon name="check" size="small" class="shrink-0 text-v2-icon-icon-base" />
+                        </Show>
+                      </button>
+                    </Show>
+                    <div class="flex shrink-0 items-center pe-1.5">
+                      <Menu gutter={4} modal={false} placement="bottom-end">
+                        <Menu.Trigger
+                          as={IconButton}
+                          variant="ghost-muted"
+                          size="small"
+                          icon={<Icon name="outline-dots" />}
+                          disabled={state.switching !== undefined}
+                          aria-label={language.t("dialog.provider.accounts.options", { account: account.label })}
+                        />
+                        {/* The modal dialog aria-hides anything added outside it, this portal included, a frame
+                            after it opens. Kobalte leaves a node marked as a top layer visible. */}
+                        <Menu.Portal
+                          ref={(el) => {
+                            el.dataset.reactAriaTopLayer = "true"
+                          }}
                         >
-                          <Menu.Item
-                            onSelect={() =>
-                              props.controller.dispatch({ type: "account.rename.started", accountID: account.id })
-                            }
-                          >
-                            {language.t("common.rename")}
-                          </Menu.Item>
-                          <Menu.Item
-                            onSelect={() =>
-                              props.controller.dispatch({ type: "account.remove.prompted", accountID: account.id })
-                            }
-                          >
-                            {language.t("dialog.provider.accounts.remove")}
-                          </Menu.Item>
-                        </Menu.Content>
-                      </Menu.Portal>
-                    </Menu>
+                          <Menu.Content onCloseAutoFocus={(event) => state.renaming && event.preventDefault()}>
+                            <Menu.Item onSelect={() => setState({ renaming: account.id, confirming: undefined })}>
+                              {language.t("common.rename")}
+                            </Menu.Item>
+                            <Menu.Item onSelect={() => setState({ confirming: account.id, renaming: undefined })}>
+                              {language.t("dialog.provider.accounts.remove")}
+                            </Menu.Item>
+                          </Menu.Content>
+                        </Menu.Portal>
+                      </Menu>
+                    </div>
                   </div>
-                </div>
-              </Show>
-            )}
-          </For>
-        </div>
-        <button
-          type="button"
-          data-action="provider-account-add"
-          class="flex h-8 w-full items-center gap-1.5 rounded-md ps-2 pe-2 text-start text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base focus-visible:-outline-offset-2 disabled:pointer-events-none"
-          disabled={!input.body.canAdd}
-          onClick={() => props.controller.dispatch({ type: "account.add" })}
-        >
-          <span class="flex size-4 shrink-0 items-center justify-center">
-            <Icon name="plus" class="text-v2-icon-icon-muted" />
-          </span>
-          {language.t("dialog.provider.accounts.add")}
-        </button>
-      </div>
-    )
-  }
-
-  function ClaudeAgentSetup(input: { body: Extract<ProviderDialogBody, { kind: "claude" }> }) {
-    const problem = () =>
-      props.controller.claudeProblem()?.message ??
-      (input.body.timedOut ? language.t("provider.connect.claudeAgent.timeout") : undefined)
-
-    return (
-      <div data-component="claude-agent-setup" class={STEP_CLASS}>
-        <p>{language.t("provider.connect.claudeAgent.description")}</p>
-        <Show when={problem()}>{(message) => <ErrorLine>{message()}</ErrorLine>}</Show>
-        <TextInput
-          class="!w-full"
-          appearance="large"
-          aria-label={language.t("provider.connect.claudeAgent.signIn.command")}
-          value="claude auth login"
-          readOnly
-          showCopyButton
-          onCopyClick={() => void copyText("claude auth login")}
-          spellcheck={false}
-          classList={{ "[&_input]:font-mono": true }}
-        />
-        <StepActions>
-          <Button
-            variant="ghost"
-            onClick={() => platform.openExternal(props.controller.claudeProblem()?.url ?? CLAUDE_CODE_SETUP_URL)}
-          >
-            {language.t("provider.connect.claudeAgent.install")}
-          </Button>
-          <Show
-            when={!input.body.checking}
-            fallback={<WaitingButton>{language.t("provider.connect.claudeAgent.checking")}</WaitingButton>}
-          >
-            <Button
-              variant="submit"
-              data-action="provider-connect-submit"
-              disabled={!input.body.canCheck}
-              onClick={props.controller.checkClaude}
-            >
-              {language.t(
-                props.controller.accounts().length > 0
-                  ? "provider.connect.claudeAgent.checkAgain"
-                  : "provider.connect.claudeAgent.connect",
+                </Show>
               )}
-            </Button>
-          </Show>
-        </StepActions>
+            </For>
+          </div>
+        </section>
+        <Button class="-mt-1 ms-2.5 self-start !px-3" disabled={state.switching !== undefined} onClick={addAccount}>
+          {language.t("dialog.provider.accounts.add")}
+        </Button>
       </div>
     )
   }
 
-  function ConsoleNoModels(input: { body: Extract<ProviderDialogBody, { kind: "no-models" }> }) {
+  function ConsoleIntro() {
     return (
-      <div role="status" class={STEP_CLASS}>
+      <div class="flex flex-col items-start gap-5 px-3">
+        <p class="text-[13px] leading-5 text-v2-text-text-muted">{language.t("provider.connect.console.intro")}</p>
+        <Button
+          size="large"
+          class="!px-3"
+          variant="contrast"
+          disabled={oauthIndex() === -1 || consoleStarting()}
+          aria-busy={consoleStarting()}
+          onClick={() => void controller.auth.select(oauthIndex())}
+        >
+          <Show when={consoleStarting()}>
+            <span class="absolute inset-0 flex items-center justify-center gap-1.5">
+              <Loader />
+              <span>{language.t("provider.connect.console.openingBrowser")}</span>
+            </span>
+          </Show>
+          <span aria-hidden={consoleStarting() ? "true" : undefined} classList={{ "opacity-0": consoleStarting() }}>
+            {language.t("provider.connect.console.continue")}
+          </span>
+        </Button>
+        <Show when={keyIndex() !== -1}>
+          <div data-component="console-service-account" class="flex h-7 items-center gap-1 text-[13px]">
+            <span class="text-v2-text-text-faint">{language.t("provider.connect.console.serviceAccount")}</span>
+            <Button
+              variant="ghost-muted"
+              data-action="provider-connect-api-key"
+              disabled={consoleStarting()}
+              onClick={() => void controller.auth.select(keyIndex())}
+            >
+              {language.t("provider.connect.console.useApiKey")}
+            </Button>
+          </div>
+        </Show>
+      </div>
+    )
+  }
+
+  function ConsoleNoModels() {
+    return (
+      <div role="status" class="flex flex-col items-start gap-5 px-3 text-[13px] leading-5 text-v2-text-text-muted">
         <div>
           <p class="flex items-center gap-2 font-medium text-v2-text-text-base">
             <Icon name="circle-check" />
@@ -1320,91 +1344,94 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
           </p>
           <p>
             {language.t(
-              input.body.catalogPending
-                ? "provider.connect.console.modelsLoading"
-                : "provider.connect.console.noModels",
+              state.catalogPending ? "provider.connect.console.modelsLoading" : "provider.connect.console.noModels",
             )}
           </p>
         </div>
-        <StepActions>
-          <Show when={!input.body.catalogPending}>
-            <Button variant="ghost" onClick={() => platform.openExternal("https://opencode.ai/console")}>
+        <div class="flex flex-wrap items-center gap-2">
+          <Show when={!state.catalogPending}>
+            <Button onClick={() => platform.openExternal("https://opencode.ai/console")}>
               {language.t("provider.connect.console.openAgain")}
             </Button>
           </Show>
           <Button
-            variant="submit"
-            disabled={input.body.refreshing}
-            aria-busy={input.body.refreshing}
-            onClick={() => props.controller.input({ type: "refresh" })}
+            disabled={controller.auth.state() === "refreshing"}
+            aria-busy={controller.auth.state() === "refreshing"}
+            onClick={() => void controller.auth.refresh()}
           >
             {language.t("provider.connect.console.refresh")}
           </Button>
-        </StepActions>
+        </div>
       </div>
     )
   }
 
-  function FirstConnectionModels(input: { body: Extract<ProviderDialogBody, { kind: "models" }> }) {
-    const managed = props.controller.managedProviders
-    const groups = props.controller.connectionGroups
+  const startWithModel = async () => {
+    const model = selectedModel()
 
-    const selected = () =>
-      props.controller.connectionModels().find((model) => modelKey(model) === input.body.selectedModel)
+    if (!model) return
+    const selection = { providerID: model.providerID, modelID: model.id }
 
-    const collapse = (providerID: string, collapsed: boolean) =>
-      props.controller.dispatch({ type: "group.collapsed", providerID, collapsed })
+    if (props.selection) {
+      props.selection.set(selection)
+      props.onDone?.()
+      dialog.close()
 
-    const confirm = () => {
-      const model = selected()
-
-      if (model)
-        props.controller.dispatch({
-          type: "model.confirmed",
-          selection: { providerID: model.providerID, modelID: model.id },
-        })
+      return
     }
 
-    function ConnectionModelList(listProps: { items: ReturnType<ProviderDialogController["connectionModels"]> }) {
-      return (
-        <SettingsList>
-          <For each={listProps.items}>
-            {(model) => {
-              const checked = () => input.body.selectedModel === modelKey(model)
+    dialog.close()
+    await tabs.newDraft(
+      {
+        server: ServerConnection.key(sdk.server),
+        directory: initialDirectory ?? data.location.default().directory,
+      },
+      undefined,
+      selection,
+    )
+  }
 
-              return (
-                <div data-component="connected-model-row-shell" class="connected-model-row-shell">
-                  <button
-                    type="button"
-                    role="radio"
-                    data-component="settings-row"
-                    data-first-provider-model=""
-                    data-selected={checked() ? "" : undefined}
-                    aria-checked={checked()}
-                    class="connected-model-row text-start"
-                    onClick={() => props.controller.dispatch({ type: "model.selected", modelKey: modelKey(model) })}
-                  >
-                    <div data-slot="settings-row-copy">
-                      <div data-slot="settings-row-title">
-                        <span class="min-w-0 truncate">{model.name}</span>
-                      </div>
-                    </div>
-                    <div data-slot="settings-row-control" class="size-4">
-                      <Show when={checked()}>
-                        <Icon name="check" class="shrink-0 text-v2-icon-icon-base" />
-                      </Show>
-                    </div>
-                  </button>
-                </div>
-              )
-            }}
-          </For>
-        </SettingsList>
-      )
-    }
-
+  function ConnectionModelList(listProps: { items: ReturnType<typeof connectionModels> }) {
     return (
-      <div data-component="first-provider-models" class="flex min-h-0 flex-1 flex-col px-2">
+      <SettingsList>
+        <For each={listProps.items}>
+          {(model) => {
+            const selected = () => state.selectedModel === modelKey(model)
+
+            return (
+              <div data-component="connected-model-row-shell" class="connected-model-row-shell">
+                <button
+                  type="button"
+                  role="radio"
+                  data-component="settings-row"
+                  data-first-provider-model=""
+                  data-selected={selected() ? "" : undefined}
+                  aria-checked={selected()}
+                  class="connected-model-row text-start focus-visible:outline-none"
+                  onClick={() => setState("selectedModel", modelKey(model))}
+                >
+                  <div data-slot="settings-row-copy">
+                    <div data-slot="settings-row-title">
+                      <span class="min-w-0 truncate">{model.name}</span>
+                    </div>
+                  </div>
+                  <div data-slot="settings-row-control" class="size-4">
+                    <Show when={selected()}>
+                      <Icon name="check" size="small" class="shrink-0 text-v2-icon-icon-base" />
+                    </Show>
+                  </div>
+                </button>
+              </div>
+            )
+          }}
+        </For>
+      </SettingsList>
+    )
+  }
+
+  function FirstConnectionModels() {
+    return (
+      <div data-component="first-provider-models" class="flex min-h-0 flex-1 flex-col px-3">
         <p class="shrink-0 pb-5 text-[13px] leading-5 text-v2-text-text-muted">
           {language.t("provider.connect.models.description")}
         </p>
@@ -1416,28 +1443,31 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
             <span class="text-[13px] font-[530] leading-4 text-v2-text-text-base">
               {language.t("provider.connect.models.available")}
             </span>
-            <Show when={managed()}>{(group) => <Badge>{group().workspace}</Badge>}</Show>
+            <Show when={managedProviders()}>{(managed) => <Badge>{managed().workspace}</Badge>}</Show>
           </div>
-          <div role="radiogroup" aria-label={language.t("provider.connect.models.list", { provider: name() })}>
+          <div role="radiogroup" aria-label={language.t("provider.connect.models.list", { provider: provider().name })}>
             <Show
-              when={managed()}
+              when={managedProviders()}
               fallback={
-                <Show when={groups().length > 1} fallback={<ConnectionModelList items={groups()[0]?.models ?? []} />}>
-                  <For each={groups()}>
+                <Show
+                  when={connectionGroups().length > 1}
+                  fallback={<ConnectionModelList items={connectionGroups()[0]?.models ?? []} />}
+                >
+                  <For each={connectionGroups()}>
                     {(group) => {
-                      const expanded = () => !input.body.collapsed[group.provider.id]
+                      const expanded = () => !state.collapsed[group.provider.id]
 
                       return (
                         <section class="settings-section" data-expanded={expanded() ? "" : undefined}>
-                          <h3 class="settings-models-group-header sticky top-0 z-[1] box-content bg-v2-background-bg-base">
+                          <h3 class="settings-models-group-header sticky top-0 z-[1] box-content bg-v2-background-bg-layer-01">
                             <button
                               type="button"
                               class="settings-models-group-trigger"
                               aria-expanded={expanded()}
-                              onClick={() => collapse(group.provider.id, expanded())}
+                              onClick={() => setState("collapsed", group.provider.id, expanded())}
                             >
                               <span class="settings-models-group-chevron">
-                                <Icon name="chevron-down" classList={{ collapsed: !expanded() }} />
+                                <Icon name="chevron-down" size="small" classList={{ collapsed: !expanded() }} />
                               </span>
                               <span class="settings-models-group-label">
                                 <ProviderModelIcon provider={group.provider} class="shrink-0" />
@@ -1455,30 +1485,28 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
                 </Show>
               }
             >
-              {(group) => (
-                <div class="provider-model-groups provider-model-groups--dialog">
-                  <For each={groups()}>
-                    {(item) => (
-                      <ProviderModelGroup
-                        provider={item.provider}
-                        name={consoleProviderName(group(), item.provider.name)}
-                        expanded={!input.body.collapsed[item.provider.id]}
-                        onExpandedChange={(value) => collapse(item.provider.id, !value)}
-                      >
-                        <ConnectionModelList items={item.models} />
-                      </ProviderModelGroup>
-                    )}
-                  </For>
-                </div>
-              )}
+              <div class="provider-model-groups provider-model-groups--dialog">
+                <For each={connectionGroups()}>
+                  {(group) => (
+                    <ProviderModelGroup
+                      provider={group.provider}
+                      name={connectionGroupName(group.provider.name)}
+                      expanded={!state.collapsed[group.provider.id]}
+                      onExpandedChange={(value) => setState("collapsed", group.provider.id, !value)}
+                    >
+                      <ConnectionModelList items={group.models} />
+                    </ProviderModelGroup>
+                  )}
+                </For>
+              </div>
             </Show>
           </div>
         </div>
         <div
           data-component="first-provider-model-footer"
-          class="-mx-4 flex h-15 shrink-0 items-center justify-end border-t border-v2-border-border-muted px-4"
+          class="-mx-5 flex h-15 shrink-0 items-center justify-end border-t border-v2-border-border-muted px-4"
         >
-          <Button variant="contrast" disabled={!selected()} onClick={confirm}>
+          <Button variant="contrast" disabled={!selectedModel()} onClick={() => void startWithModel()}>
             {language.t("common.continue")}
           </Button>
         </div>
@@ -1486,79 +1514,104 @@ function ProviderSteps(props: { provider: string; controller: ProviderDialogCont
     )
   }
 
-  const kind = (value: ProviderDialogBody["kind"]) => body().kind === value
-
-  function narrow<K extends ProviderDialogBody["kind"]>(value: K) {
-    const current = body()
-    const matches = (item: ProviderDialogBody): item is Extract<ProviderDialogBody, { kind: K }> => item.kind === value
-
-    return matches(current) ? current : undefined
-  }
-
-  function StepContent() {
-    return (
-      <div
-        data-component="provider-connect-content"
-        data-scrollable
-        class="flex min-h-0 flex-1 flex-col overflow-y-auto"
-        classList={{ "pb-2": view().frame === "provider" && !kind("methods") }}
-      >
-        <Switch>
-          <Match when={narrow("no-models")}>{(current) => <ConsoleNoModels body={current()} />}</Match>
-          <Match when={narrow("console-sign-in")}>
-            {(current) => (
-              <div class="px-2">
+  return (
+    <Show when={!state.models} fallback={<FirstConnectionModels />}>
+      <div class="flex min-h-0 flex-1 flex-col">
+        <div
+          class={isConsole ? "flex shrink-0 items-center gap-2 px-3 pb-6" : "flex h-10 shrink-0 items-start gap-2 px-3"}
+        >
+          <ProviderModelIcon
+            provider={provider()}
+            class={isConsole ? "shrink-0 text-v2-icon-icon-base" : "mt-0.5 shrink-0 text-v2-icon-icon-base"}
+          />
+          <div class="text-[15px] font-[530] leading-5 tracking-[-0.13px] text-v2-text-text-base">
+            <DialogTitle>
+              <Switch>
+                <Match when={showAccounts()}>{provider().name}</Match>
+                <Match when={isConsole && controller.auth.state() === "error"}>
+                  {language.t("provider.connect.opencode.errorTitle")}
+                </Match>
+                <Match when={consoleSignIn()}>
+                  {language.t(
+                    props.provider === "opencode-go"
+                      ? "provider.connect.console.titleGo"
+                      : "provider.connect.console.title",
+                  )}
+                </Match>
+                <Match
+                  when={
+                    props.provider === "anthropic" && controller.currentMethod()?.label?.toLowerCase().includes("max")
+                  }
+                >
+                  {language.t("provider.connect.title.anthropicProMax")}
+                </Match>
+                <Match when={props.provider === "opencode"}>
+                  {language.t("provider.connect.title", { provider: language.t("provider.connect.opencode.name") })}
+                </Match>
+                <Match when={true}>{language.t("provider.connect.title", { provider: provider().name })}</Match>
+              </Switch>
+            </DialogTitle>
+          </div>
+        </div>
+        <div
+          data-component="provider-connect-content"
+          class={isConsole ? "flex min-h-0 flex-1 flex-col overflow-y-auto pb-4" : "flex min-h-0 flex-1 flex-col"}
+        >
+          <Show when={remote}>
+            <div class="mb-5 px-3">
+              <RemoteAuthNotice server={sdk.server} />
+            </div>
+          </Show>
+          <Switch>
+            <Match when={state.noModels && controller.auth.state() !== "error"}>
+              <ConsoleNoModels />
+            </Match>
+            <Match when={consoleSignIn()}>
+              <div class="px-3">
                 <ConsoleAuthorization
                   code={code()}
-                  browserFailed={connect().browserFailed}
-                  copied={current().copy === "copied"}
-                  copyFailed={current().copy === "failed"}
-                  onCopy={() => void props.controller.copyLink()}
+                  browserFailed={controller.browserFailed()}
+                  copied={state.copied}
+                  copyFailed={state.copyFailed}
+                  onCopy={() => void copyLink()}
+                  onOpen={() => void controller.auth.open()}
                 />
               </div>
-            )}
-          </Match>
-          <Match when={narrow("claude")}>{(current) => <ClaudeAgentSetup body={current()} />}</Match>
-          <Match when={narrow("accounts")}>{(current) => <AccountsView body={current()} />}</Match>
-          <Match when={kind("busy")}>
-            <div class="px-2">
-              <StatusRow>{language.t("provider.connect.status.inProgress")}</StatusRow>
-            </div>
-          </Match>
-          <Match when={kind("environment-only")}>
-            <div class="px-2 text-[13px] font-[440] leading-5 tracking-[-0.04px] text-v2-text-text-muted">
-              {language.t("dialog.provider.environmentOnly")}
-            </div>
-          </Match>
-          <Match when={kind("methods")}>
-            <MethodSelection />
-          </Match>
-          <Match when={kind("form")}>
-            <AuthFormView />
-          </Match>
-          <Match when={kind("failed")}>
-            <ErrorRow />
-          </Match>
-          <Match when={kind("command")}>
-            <CommandView />
-          </Match>
-          <Match when={kind("key")}>
-            <ApiAuthView />
-          </Match>
-          <Match when={kind("code")}>
-            <OAuthCodeView />
-          </Match>
-          <Match when={kind("browser")}>
-            <OAuthAutoView />
-          </Match>
-        </Switch>
+            </Match>
+            <Match when={showAccounts() && controller.methodIndex() === undefined}>
+              <AccountsView />
+            </Match>
+            <Match when={consoleIntro()}>
+              <ConsoleIntro />
+            </Match>
+            <Match when={controller.busy()}>
+              <div class="px-3">
+                <StatusRow>{language.t("provider.connect.status.inProgress")}</StatusRow>
+              </div>
+            </Match>
+            <Match when={controller.methodIndex() === undefined}>
+              <MethodSelection />
+            </Match>
+            <Match when={controller.auth.state() === "form"}>
+              <AuthFormView />
+            </Match>
+            <Match when={controller.auth.state() === "error"}>
+              <div class="px-3">
+                <ErrorRow />
+              </div>
+            </Match>
+            <Match when={controller.currentMethod()?.type === "key"}>
+              <ApiAuthView />
+            </Match>
+            <Match when={controller.authorization()?.mode === "code"}>
+              <OAuthCodeView />
+            </Match>
+            <Match when={controller.authorization()?.mode === "auto"}>
+              <OAuthAutoView />
+            </Match>
+          </Switch>
+        </div>
       </div>
-    )
-  }
-
-  return (
-    <Show when={narrow("models")} fallback={<StepContent />}>
-      {(models) => <FirstConnectionModels body={models()} />}
     </Show>
   )
 }

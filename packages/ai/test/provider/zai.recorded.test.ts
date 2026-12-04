@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect } from "effect"
-import { ai, LLMEvent, type LLMResponse, Message, ToolDefinition } from "../../src/effect.js"
+import { LLM, LLMEvent, LLMRequest, Message, ToolDefinition, type LLMResponse } from "../../src/index.js"
 import { ZAI } from "../../src/providers.js"
 import { LLMClient } from "../../src/route.js"
 import { compileRequest } from "../../src/route/client.js"
@@ -25,10 +25,10 @@ for (const effort of [undefined, "low", "high", "max"] as const) {
     { tags: ["text", "reasoning", "usage"] },
     () =>
       Effect.gen(function* () {
-        const request = ai.request({
+        const request = LLM.request({
           model: ZAI.configure({ apiKey, providerOptions: { reasoningEffort: effort } }).model("glm-5.3"),
           prompt: "What is 173 multiplied by 219? Reply with only the final integer.",
-          maxTokens: 4096,
+          generation: { maxTokens: 4096 },
         })
         const compiled = yield* compileRequest(request)
         expect(compiled.body.thinking).toBeUndefined()
@@ -48,7 +48,7 @@ recorded.effect.with(
   { tags: ["tool", "tool-loop", "reasoning", "continuation"] },
   () =>
     Effect.gen(function* () {
-      const request = ai.request({
+      const request = LLM.request({
         model: ZAI.configure({
           apiKey,
           providerOptions: { reasoningEffort: "high", thinking: { type: "enabled", clear_thinking: false } },
@@ -56,7 +56,7 @@ recorded.effect.with(
         prompt:
           "We have a budget of 38000 dollars for 219 trips costing 173 dollars each. Calculate whether that is affordable. If it is, use get_weather to look up the current weather in Paris. After receiving the result, report the weather in one short sentence.",
         tools: [weather],
-        maxTokens: 4096,
+        generation: { maxTokens: 4096 },
       })
       const first = yield* LLMClient.generate(request)
       expect(first.toolCalls).toMatchObject([{ name: "get_weather", input: { city: "Paris" } }])
@@ -64,8 +64,7 @@ recorded.effect.with(
       expect(first.reasoning.length).toBeGreaterThan(0)
       expect(first.events.some(LLMEvent.is.toolInputDelta)).toBe(true)
       expectUsage(first)
-      const continuation = {
-        ...request,
+      const continuation = LLMRequest.update(request, {
         messages: [
           ...request.messages,
           first.message,
@@ -73,7 +72,7 @@ recorded.effect.with(
             Message.tool({ id: call.id, name: call.name, result: { condition: "sunny", temperature: "18C" } }),
           ),
         ],
-      }
+      })
       const compiled = yield* compileRequest(continuation)
       expect(compiled.body.messages).toEqual(
         expect.arrayContaining([expect.objectContaining({ role: "assistant", reasoning_content: first.reasoning })]),
@@ -83,14 +82,13 @@ recorded.effect.with(
       expect(second.toolCalls).toHaveLength(0)
       expect(second.finishReason.normalized).toBe("stop")
       expectUsage(second)
-      const followUp = {
-        ...continuation,
+      const followUp = LLMRequest.update(continuation, {
         messages: [
           ...continuation.messages,
           second.message,
           Message.user("What temperature did the tool report? Reply with only the temperature."),
         ],
-      }
+      })
       const replay = yield* compileRequest(followUp)
       expect(replay.body.messages).toEqual(
         expect.arrayContaining(

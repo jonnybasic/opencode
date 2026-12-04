@@ -11,12 +11,10 @@ import { ClipboardProvider, useClipboard } from "./context/clipboard"
 import { LogProvider, type LogSink } from "./context/log"
 import { ExitProvider, useExit } from "./context/exit"
 import { EpilogueProvider } from "./context/epilogue"
-import { epilogue, type SessionEpilogue } from "./util/presentation"
 import { Selection } from "./util/selection"
 import {
   CliRenderEvents,
   createCliRenderer,
-  getTreeSitterClient,
   MouseButton,
   type CliRenderer,
   type CliRendererConfig,
@@ -66,7 +64,6 @@ import { PermissionProvider } from "./context/permission"
 import { DialogModel } from "./component/dialog-model"
 import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
-import { DialogUsage } from "./component/usage"
 import { DialogStatus } from "./component/dialog-status"
 import { DialogConfig } from "./component/dialog-config"
 import { DialogDebug } from "./component/dialog-debug"
@@ -110,12 +107,11 @@ import { cliErrorMessage, errorFormat } from "./util/error"
 import { AttentionProvider } from "./context/attention"
 import { StorageProvider, useStorage } from "./context/storage"
 import { SessionTerminalsProvider } from "./context/session-terminals"
-import { ClientMcp } from "./context/client-mcp"
 import { PanelProvider, usePanel } from "./context/panel"
 import { SessionFrame } from "./component/session-frame"
 import { createTuiClipboard } from "./clipboard"
 
-const appGlobalBindingCommands = ["session.list", "session.new", "open.menu", "terminal.suspend"] as const
+const appGlobalBindingCommands = ["session.list", "session.new", "open.menu"] as const
 
 const sessionTabBindingCommands = [
   "session.tab.next",
@@ -157,7 +153,6 @@ const appBindingCommands = [
   "model.cycle_favorite_reverse",
   "agent.list",
   "mcp.list",
-  "usage.show",
   "agent.cycle",
   "agent.cycle.reverse",
   "variant.cycle",
@@ -178,6 +173,7 @@ const appBindingCommands = [
   "diff.open",
   "app.debug",
   "app.console",
+  "terminal.suspend",
   "terminal.title.toggle",
   "app.toggle.animations",
   "app.toggle.file_context",
@@ -189,7 +185,6 @@ export type TuiInput = {
   app: TuiApp
   server: {
     endpoint: Endpoint
-    local?: boolean
     service?: {
       reconnect: (signal: AbortSignal) => Promise<Endpoint>
       restart: () => Promise<void>
@@ -217,10 +212,9 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
   const config = Config.resolve(yield* Effect.tryPromise(() => input.config.get()), {
     terminalSuspend: process.platform !== "win32",
   })
-  const headers = Service.headers(input.server.endpoint)
   const options = {
     baseUrl: input.server.endpoint.url,
-    headers,
+    headers: Service.headers(input.server.endpoint),
     fetch: noTimeoutFetch,
   }
   const api = OpenCode.make(options)
@@ -237,16 +231,12 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         reconnect: async (signal: AbortSignal) => {
           const endpoint = await managed.reconnect(signal)
           const next = { baseUrl: endpoint.url, headers: Service.headers(endpoint), fetch: noTimeoutFetch }
-          return { api: OpenCode.make(next), url: endpoint.url, headers: next.headers }
+          return { api: OpenCode.make(next), url: endpoint.url }
         },
         restart: managed.restart,
       }
     : undefined
-  const exit = {
-    session: undefined as SessionEpilogue | undefined,
-    updatedVersion: undefined as string | undefined,
-    reason: undefined as unknown,
-  }
+  const exit = { epilogue: undefined as string | undefined, reason: undefined as unknown }
   const result = yield* Effect.scoped(
     Effect.gen(function* () {
       const options = {
@@ -327,12 +317,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                   destroyRenderer(renderer)
                 }}
               >
-                <EpilogueProvider
-                  value={{
-                    session: (value) => (exit.session = value),
-                    updatedVersion: (version) => (exit.updatedVersion = version),
-                  }}
-                >
+                <EpilogueProvider set={(value) => (exit.epilogue = value)}>
                   <TuiAppProvider value={input.app}>
                     <ErrorBoundary
                       fallback={(error, reset) => (
@@ -362,7 +347,6 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                               value={{
                                 platform: process.platform,
                                 variables: input.environment,
-                                localServer: input.server.local,
                               }}
                             >
                               <TuiStartupProvider
@@ -403,12 +387,7 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                 : undefined
                                             }
                                           >
-                                            <ClientProvider
-                                              api={api}
-                                              url={input.server.endpoint.url}
-                                              headers={headers}
-                                              service={service}
-                                            >
+                                            <ClientProvider api={api} url={input.server.endpoint.url} service={service}>
                                               <PermissionProvider>
                                                 <DataProvider directory={directory}>
                                                   <LocationProvider>
@@ -419,7 +398,6 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                           source={createThemeSource(global.config)}
                                                         >
                                                           <ThemeErrorToast />
-                                                          <ClientMcp />
                                                           <LocalProvider>
                                                             <PromptStashProvider>
                                                               <DialogProvider>
@@ -479,14 +457,13 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
         }
       })
       yield* shutdown.await
-      return { session: exit.session, updatedVersion: exit.updatedVersion, reason: exit.reason }
+      return { epilogue: exit.epilogue, reason: exit.reason }
     }),
   )
   yield* Effect.sync(() => {
     if (result.reason !== undefined)
       process.stderr.write((cliErrorMessage(result.reason) ?? errorFormat(result.reason)) + "\n")
-    const text = epilogue({ session: result.session, updatedVersion: result.updatedVersion })
-    if (text) process.stdout.write(text + "\n")
+    if (result.epilogue) process.stdout.write(result.epilogue + "\n")
   })
 })
 
@@ -517,28 +494,12 @@ function App() {
   const clipboard = useClipboard()
   const terminalEnvironment = useTuiTerminalEnvironment()
   let paletteTimer: ReturnType<typeof setTimeout> | undefined
-  let disposed = false
-  // OpenTUI draws Markdown prose natively, so the first thought or code fence would start the tree-sitter worker
-  // and load the markdown grammars itself. Do that once the first frame is out, off the main thread.
-  const warmHighlighter = async () => {
-    if (disposed) return
-    const client = getTreeSitterClient()
-    await client.initialize()
-    for (const filetype of ["markdown", "markdown_inline"]) {
-      if (disposed) return
-      await client.preloadParser(filetype)
-    }
-  }
   const afterFrame = () => {
     // The native writer can still be flushing the frame when FRAME fires. Keep OSC probes behind visible app output.
-    paletteTimer = setTimeout(() => {
-      afterPaint()
-      warmHighlighter().catch(() => {})
-    }, 50)
+    paletteTimer = setTimeout(afterPaint, 50)
   }
   onMount(() => renderer.once(CliRenderEvents.FRAME, afterFrame))
   onCleanup(() => {
-    disposed = true
     renderer.off(CliRenderEvents.FRAME, afterFrame)
     if (paletteTimer) clearTimeout(paletteTimer)
   })
@@ -712,7 +673,6 @@ function App() {
         limit: 1,
         order: "desc",
         parentID: null,
-        archived: false,
         directory: location.directory,
       })
       .then((response) => {
@@ -972,15 +932,6 @@ function App() {
         },
       },
       {
-        name: "usage.show",
-        title: "View usage",
-        category: "Agent",
-        slash: { name: "usage" },
-        run: () => {
-          dialog.replace(() => <DialogUsage />)
-        },
-      },
-      {
         name: "mcp.list",
         title: "MCP servers",
         category: "Agent",
@@ -1036,7 +987,7 @@ function App() {
         name: "provider.connect",
         title: "Connect an integration",
         suggested: !connected(),
-        slash: { name: "connect", aliases: ["login", "auth"] },
+        slash: { name: "connect" },
         run: () => {
           dialog.replace(() => (
             <DialogIntegration

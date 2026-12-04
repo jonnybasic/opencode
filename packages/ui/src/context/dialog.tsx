@@ -1,8 +1,6 @@
 import {
-  type Accessor,
   createContext,
   createEffect,
-  createMemo,
   createRoot,
   createSignal,
   getOwner,
@@ -10,7 +8,6 @@ import {
   type Owner,
   type ParentProps,
   runWithOwner,
-  untrack,
   useContext,
   type JSX,
   startTransition,
@@ -18,192 +15,172 @@ import {
 } from "solid-js"
 import { Dialog as Kobalte } from "@kobalte/core/dialog"
 import { makeEventListener } from "@solid-primitives/event-listener"
-import { uuid } from "@opencode/util/uuid"
-import {
-  createDialogStackState,
-  selectLayerClosing,
-  selectLayerIndex,
-  selectLayerModal,
-  selectTopDialog,
-  transitionDialogStack,
-  type DialogStackEffect,
-  type DialogStackEvent,
-} from "./dialog-machine"
 
 type DialogElement = () => JSX.Element
 
-export type FocusReturn = { element: HTMLElement; visible: boolean; range?: Range }
+type FocusReturn = { element: HTMLElement; range?: Range }
 
-/** What an open mounts: its content, the owner it renders under, and who hears that it closed. */
-type DialogRequest = { element: DialogElement; owner: Owner; onClose?: () => void }
-
-type Layer = {
-  attempt: number
+type Active = {
+  id: string
   node: JSX.Element
+  dispose: () => void
   owner: Owner
   onClose?: () => void
-  dispose: () => void
-  ref: () => HTMLDivElement | undefined
+  setClosing: (closing: boolean) => void
+  /** Where focus was before this dialog opened, or before the dialogs it replaced opened. */
+  focus?: FocusReturn
+  returnFocus: () => void
 }
 
 const Context = createContext<ReturnType<typeof init>>()
 
-// Lets the dialog rendered in a layer opt out of closing on a backdrop click, or ask for a longer exit animation. A
-// contained layer also says which element holds it, so presses outside that element leave the dialog open.
-const LayerContext = createContext<{
-  readonly id: string
-  /** This layer's mount, which a `close()` from inside it targets. */
-  readonly attempt: number
-  /** True from the moment this dialog starts closing, through its exit animation. */
-  readonly closing: Accessor<boolean>
-  setBackdropDismiss: (value: boolean) => void
-  setExitDuration: (ms: number) => void
-  container?: HTMLElement
-}>()
+// Lets the dialog rendered in a layer opt out of closing on a backdrop click.
+const LayerContext = createContext<{ setBackdropDismiss: (value: boolean) => void }>()
 
 export function useDialogLayer() {
   return useContext(LayerContext)
 }
 
-function init(container: () => HTMLElement | undefined) {
-  const [machine, setMachine] = createSignal(createDialogStackState<FocusReturn>())
-  const [layers, setLayers] = createSignal<Layer[]>([])
-  const timers = new Map<number, ReturnType<typeof setTimeout>>()
-  // Events an effect raises synchronously (a dialog closing as it renders or disposes) wait behind it.
-  const queue: DialogStackEvent<FocusReturn, DialogRequest>[] = []
+function init() {
+  const [stack, setStack] = createSignal<Active[]>([])
+  // A dialog is closing from the moment its close starts until its exit animation ends and it is disposed.
+  const closing = new Map<string, ReturnType<typeof setTimeout> | undefined>()
+  // The same ids, reactive, so the top dialog that stays open owns the focus trap during an exit animation.
+  const [exiting, setExiting] = createSignal<ReadonlySet<string>>(new Set())
+  // The top dialog that stays open. A dialog without an exit animation leaves the DOM as soon as it starts closing, so
+  // it stops being the active dialog then, not when it is disposed.
+  const top = () => stack().findLast((item) => !exiting().has(item.id))
+  const lock = { value: false }
+  const state = { disposed: false }
 
-  const dispatch = (event: DialogStackEvent<FocusReturn, DialogRequest>) => {
-    queue.push(event)
-
-    if (queue.length === 1) untrack(drain)
+  // Detach the stack before disposing, so cleanups that close dialogs find nothing to admit. Every dialog is
+  // drained even when one throws. A replaced dialog that was not already closing still hears onClose.
+  const disposeAll = (notify: boolean) => {
+    const items = stack()
+    const exited = new Set(closing.keys())
+    setStack([])
+    closing.forEach((timer) => clearTimeout(timer))
+    closing.clear()
+    setExiting(new Set<string>())
+    items.forEach((item) => {
+      if (notify && !exited.has(item.id)) isolate(() => item.onClose?.())
+      isolate(item.dispose)
+    })
   }
 
-  const drain = () => {
-    const event = queue[0]
+  onCleanup(() => {
+    state.disposed = true
+    disposeAll(false)
+  })
 
-    if (!event) return
+  const finish = (current: Active) => {
+    // Scheduled first, so the dialog still goes away when a callback throws.
+    closing.set(
+      current.id,
+      setTimeout(() => {
+        closing.delete(current.id)
 
-    try {
-      const prev = machine()
-      const next = transitionDialogStack(prev, event)
+        if (closing.size === 0) lock.value = false
+        setExiting((ids) => new Set([...ids].filter((id) => id !== current.id)))
+        setStack((items) => items.filter((item) => item.id !== current.id))
+        current.dispose()
+      }, 100),
+    )
+    setExiting((ids) => new Set([...ids, current.id]))
+    isolate(() => current.onClose?.())
+    current.setClosing(true)
 
-      // Committed before the effects, so a closing layer's Kobalte dialog has closed by the time focus returns. A reader
-      // of the state or an effect that throws must not stop the queue or skip the other effects.
-      if (next.state !== prev) isolate(() => setMachine(next.state))
-      next.effects.forEach((effect) => isolate(() => run(effect)))
-    } finally {
-      queue.shift()
-      drain()
-    }
+    // Only the top open dialog holds focus. It returns before close() does, as a native dialog's does, so an
+    // action that runs after closing, such as a palette command that opens the terminal, can move it on.
+    if (stack().findLast((item) => item === current || !closing.has(item.id)) === current) current.returnFocus()
   }
 
-  const run = (effect: DialogStackEffect<FocusReturn, DialogRequest>) => {
-    if (effect.type === "mount") return mount(effect)
+  /** Programmatic close. Without an id it closes the top dialog, one at a time; with an id it never waits. */
+  const close = (id?: string) => {
+    const current = id ? stack().find((item) => item.id === id) : stack().at(-1)
 
-    if (effect.type === "discard") return void (effect.notify && effect.request.onClose?.())
-
-    if (effect.type === "timer.start") {
-      clearTimeout(timers.get(effect.attempt))
-      timers.set(
-        effect.attempt,
-        setTimeout(() => dispatch({ type: "exit.completed", attempt: effect.attempt }), effect.delayMs),
-      )
-
-      return
-    }
-
-    if (effect.type === "timer.stop") {
-      clearTimeout(timers.get(effect.attempt))
-      timers.delete(effect.attempt)
-
-      return
-    }
-
-    const layer = layers().find((item) => item.attempt === effect.attempt)
-
-    if (effect.type === "notify.close") return layer?.onClose?.()
-
-    if (effect.type === "focus.return") {
-      const ref = layer?.ref()
-
-      // A close inside a reactive update unmounts the dialog, and its focus trap, only when the update ends.
-      if (ref?.contains(document.activeElement)) return queueMicrotask(() => returnFocus(effect.focus, ref))
-
-      return returnFocus(effect.focus, ref)
-    }
-
-    timers.delete(effect.attempt)
-    setLayers((items) => items.filter((item) => item.attempt !== effect.attempt))
-
-    if (effect.notify) isolate(() => layer?.onClose?.())
-    layer?.dispose()
+    if (!current || closing.has(current.id) || (!id && lock.value)) return
+    closing.set(current.id, undefined)
+    lock.value = true
+    finish(current)
   }
 
-  onCleanup(() => dispatch({ type: "disposed" }))
+  /** Escape, a backdrop click, or Kobalte dismissing: only the top dialog, and one per exit animation. */
+  const dismiss = (id?: string) => {
+    const current = stack().at(-1)
 
-  // Escape is captured only while a dialog is open, not while the last one plays its exit animation.
-  const open = createMemo(() => !!selectTopDialog(machine()))
-
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape") return
-
-    // Escape in the page around a contained stack belongs to the page.
-    const within = container()
-
-    if (within && event.target instanceof Node && !within.contains(event.target)) return
-
-    // A control that cancels its own edit on Escape, such as an inline rename, keeps the dialog open.
-    if (event.target instanceof Element && event.target.closest("[data-owns-escape]")) return
-    dispatch({ type: "dismiss" })
-    event.preventDefault()
-    event.stopPropagation()
+    if (!current || (id && current.id !== id) || closing.has(current.id) || lock.value) return
+    closing.set(current.id, undefined)
+    lock.value = true
+    finish(current)
   }
 
   createEffect(() => {
-    if (!open()) return
+    if (stack().length === 0) return
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+
+      // A control that cancels its own edit on Escape, such as an inline rename, keeps the dialog open.
+      if (event.target instanceof Element && event.target.closest("[data-owns-escape]")) return
+      dismiss()
+      event.preventDefault()
+      event.stopPropagation()
+    }
 
     makeEventListener(window, "keydown", onKeyDown, { capture: true })
   })
 
-  const mount = (effect: Extract<DialogStackEffect<FocusReturn, DialogRequest>, { type: "mount" }>) => {
-    const attempt = effect.attempt
-    const zIndex = () => String(50 + selectLayerIndex(machine(), attempt) * 10)
-    // A function, not an inline `&&`: the compiler wraps an inline condition in a memo on every read of the prop, and
-    // Kobalte reads it outside any owner, from outside-pointer handlers and while the closing dialog unmounts.
-    const modal = () => selectLayerModal(machine(), attempt, !!container())
-    let ref: HTMLDivElement | undefined
-    let dispose = () => {}
+  const mount = (
+    element: DialogElement,
+    owner: Owner,
+    onClose: (() => void) | undefined,
+    key: string | undefined,
+    focus: FocusReturn | undefined,
+  ) => {
+    // A deferred open (e.g. from a focus callback) must not mount after the provider is gone.
+    if (state.disposed) return
+    const id = key ?? Math.random().toString(36).slice(2)
 
-    // Kobalte's scroll lock stays on touch devices, where it also stops a touch from scrolling the page behind the
-    // dialog. With a mouse or trackpad the shell's own lock is enough (its body does not scroll), and Kobalte's reads
-    // layout as the dialog opens and puts a non-passive wheel listener on the document.
-    const touch = window.matchMedia("(hover: none) and (pointer: coarse)").matches
+    // The layer follows the dialog's current place in the stack, so a new top dialog always renders above.
+    const layer = () =>
+      Math.max(
+        0,
+        stack().findIndex((item) => item.id === id),
+      )
 
-    const node = runWithOwner(effect.request.owner, () =>
+    const zIndex = () => String(50 + layer() * 10)
+    let dispose: (() => void) | undefined
+    let setClosing: ((closing: boolean) => void) | undefined
+    let layerRef: HTMLDivElement | undefined
+
+    // Stacked dialogs render as sibling portals, so only the top layer may own the focus trap.
+    const node = runWithOwner(owner, () =>
       createRoot((d: () => void) => {
         dispose = d
-        const closing = createMemo(() => selectLayerClosing(machine(), attempt))
+        const [closing, setClosingSignal] = createSignal(false)
+        const [backdropDismiss, setBackdropDismiss] = createSignal(true)
+        setClosing = setClosingSignal
 
         return (
           <Kobalte
-            modal={modal()}
-            preventScroll={touch}
+            modal={top()?.id === id}
             open={!closing()}
             onOpenChange={(open: boolean) => {
-              if (!open) dispatch({ type: "layer.dismiss", attempt })
+              if (!open) dismiss(id)
             }}
           >
-            <Kobalte.Portal mount={container()}>
+            <Kobalte.Portal>
               <Kobalte.Overlay
                 data-component="dialog-overlay"
-                data-floating-overlay
-                data-dialog-backdrop={selectLayerIndex(machine(), attempt)}
                 style={{ "z-index": zIndex() }}
-                onClick={() => dispatch({ type: "backdrop.click", attempt })}
+                onClick={() => {
+                  if (backdropDismiss()) dismiss(id)
+                }}
               />
               <div
-                ref={ref}
-                data-dialog-layer={selectLayerIndex(machine(), attempt)}
+                ref={layerRef}
+                data-dialog-layer={layer()}
                 style={{
                   position: "fixed",
                   inset: "0",
@@ -214,18 +191,7 @@ function init(container: () => HTMLElement | undefined) {
                   "pointer-events": "none",
                 }}
               >
-                <LayerContext.Provider
-                  value={{
-                    id: effect.id,
-                    attempt,
-                    closing,
-                    setBackdropDismiss: (enabled) => dispatch({ type: "layer.backdrop-dismiss", attempt, enabled }),
-                    setExitDuration: (exitMs) => dispatch({ type: "layer.exit-duration", attempt, exitMs }),
-                    container: container(),
-                  }}
-                >
-                  {effect.request.element()}
-                </LayerContext.Provider>
+                <LayerContext.Provider value={{ setBackdropDismiss }}>{element()}</LayerContext.Provider>
               </div>
             </Kobalte.Portal>
           </Kobalte>
@@ -233,45 +199,55 @@ function init(container: () => HTMLElement | undefined) {
       }),
     )
 
-    setLayers((items) => [
-      ...items,
-      {
-        attempt,
-        node,
-        owner: effect.request.owner,
-        onClose: effect.request.onClose,
-        dispose,
-        ref: () => ref,
+    if (!dispose || !setClosing) return
+
+    const active: Active = {
+      id,
+      node,
+      dispose,
+      owner,
+      onClose,
+      setClosing,
+      focus,
+      returnFocus: () => {
+        // A close inside a reactive update unmounts the dialog, and its focus trap, only when the update ends.
+        if (layerRef?.contains(document.activeElement)) return queueMicrotask(() => returnFocus(focus, layerRef))
+        returnFocus(focus, layerRef)
       },
-    ])
+    }
+
+    setStack((items) => [...items, active])
+  }
+
+  const push = (element: DialogElement, owner: Owner, onClose?: () => void, id?: string) => {
+    lock.value = false
+    mount(element, owner, onClose, id, captureFocus())
+  }
+
+  const show = (element: DialogElement, owner: Owner, onClose?: () => void, id?: string) => {
+    // A replacement returns focus to where the dialogs it replaces would have, not to their now-removed content.
+    const focus = stack().length > 0 ? stack()[0].focus : captureFocus()
+    disposeAll(true)
+    lock.value = false
+    mount(element, owner, onClose, id, focus)
   }
 
   return {
-    dispatch,
-    active: () => selectTopDialog(machine()),
-    /** Stacked dialogs render under the owner of the dialog below, so they see the same context. */
-    base: () => layers().at(-1)?.owner,
-    open: (mode: "show" | "push", request: DialogRequest, id: string | undefined, aborted: boolean) => {
-      const focus = captureFocus()
-
-      const state = untrack(machine)
-
-      const first = state.status === "active" ? state.entries[0] : undefined
-
-      // A new open can happen during the exit animation, after the user is already back in the opener and has moved
-      // its caret.
-      const refreshFocus =
-        first?.status === "closing" && focus?.range !== undefined && focus.element === first.focus?.element
-
-      return dispatch({ type: "open", mode, id: id ?? uuid(), aborted, focus, refreshFocus, request })
-    },
-    layers,
+    stack,
+    top,
+    close,
+    show,
+    push,
   }
 }
 
 /** Runs a dialog callback so its throw is reported without stopping the caller's cleanup. */
 function isolate(fn: () => void) {
-  void Promise.try(fn).catch((cause: unknown) => console.error("[dialog]", cause))
+  try {
+    fn()
+  } catch (error) {
+    console.error("[dialog]", error)
+  }
 }
 
 /** Remembers the focused element and, in editable content, the caret, which focusing alone does not restore. */
@@ -280,14 +256,12 @@ function captureFocus(): FocusReturn | undefined {
 
   if (!(element instanceof HTMLElement) || element === document.body) return
   const selection = document.getSelection()
-  // Closing with Escape counts as keyboard use, so Chromium would ring a control the pointer had focused.
-  const visible = element.matches(":focus-visible")
 
   if (!element.isContentEditable || !selection?.rangeCount || !element.contains(selection.anchorNode)) {
-    return { element, visible }
+    return { element }
   }
 
-  return { element, visible, range: selection.getRangeAt(0).cloneRange() }
+  return { element, range: selection.getRangeAt(0).cloneRange() }
 }
 
 /** Kobalte only returns focus to a dialog trigger, and these dialogs open without one. */
@@ -298,8 +272,7 @@ function returnFocus(focus: FocusReturn | undefined, layer: HTMLElement | undefi
 
   // Something outside the closed dialog already has focus, for example because the dialog's onClose moved it.
   if (active && active !== document.body && !layer?.contains(active)) return
-
-  focus.element.focus({ preventScroll: true, focusVisible: focus.visible })
+  focus.element.focus({ preventScroll: true })
 
   if (!focus.range || !focus.element.contains(focus.range.commonAncestorContainer)) return
   const selection = document.getSelection()
@@ -307,18 +280,14 @@ function returnFocus(focus: FocusReturn | undefined, layer: HTMLElement | undefi
   selection?.addRange(focus.range)
 }
 
-/**
- * `container` keeps the dialogs inside one element, as a component preview does: they render in it, non-modal, and the
- * page around it stays usable. The element must be a containing block for fixed positioning (e.g. `contain: layout`).
- */
-export function DialogProvider(props: ParentProps<{ container?: HTMLElement }>) {
-  const ctx = init(() => props.container)
+export function DialogProvider(props: ParentProps) {
+  const ctx = init()
 
   return (
     <Context.Provider value={ctx}>
       {props.children}
       <div data-component="dialog-stack">
-        <For each={ctx.layers()}>{(item) => item.node}</For>
+        <For each={ctx.stack()}>{(item) => item.node}</For>
       </div>
     </Context.Provider>
   )
@@ -326,7 +295,6 @@ export function DialogProvider(props: ParentProps<{ container?: HTMLElement }>) 
 
 export function useDialog() {
   const ctx = useContext(Context)
-  const layer = useContext(LayerContext)
   const owner = getOwner()
 
   if (!owner) {
@@ -340,37 +308,30 @@ export function useDialog() {
   return {
     /** The top dialog that is open. One that has started closing no longer counts, though it waits to be disposed. */
     get active() {
-      return ctx.active()
-    },
-    /** Inside a dialog, true from the moment that dialog starts closing; outside every dialog, false. */
-    get closing() {
-      return layer?.closing() ?? false
+      return ctx.top()
     },
     /**
      * id lets the caller close this dialog later rather than whichever is on top. Opening is deferred; once
      * signal aborts, the open neither mounts nor replaces anything and onClose runs as for a replaced dialog.
      */
     show(element: DialogElement, onClose?: () => void, id?: string, signal?: AbortSignal) {
-      const base = ctx.base() ?? owner
+      const base = ctx.stack().at(-1)?.owner ?? owner
 
-      return startTransition(() => ctx.open("show", { element, owner: base, onClose }, id, !!signal?.aborted))
+      return startTransition(() => {
+        if (signal?.aborted) return isolate(() => onClose?.())
+        ctx.show(element, base, onClose, id)
+      })
     },
     push(element: DialogElement, onClose?: () => void, id?: string, signal?: AbortSignal) {
-      const base = ctx.base() ?? owner
+      const base = ctx.stack().at(-1)?.owner ?? owner
 
-      return startTransition(() => ctx.open("push", { element, owner: base, onClose }, id, !!signal?.aborted))
+      return startTransition(() => {
+        if (signal?.aborted) return isolate(() => onClose?.())
+        ctx.push(element, base, onClose, id)
+      })
     },
-    /**
-     * Programmatic close. With an id it closes that dialog at once. Without one, called inside a dialog, it closes that
-     * dialog, or the dialog that replaced it through `show`, and nothing once it is gone; outside every dialog it closes
-     * the top one. Either way one at a time, so a double click closes one dialog.
-     */
     close(id?: string) {
-      ctx.dispatch({ type: "close", id, layer: layer?.attempt })
-    },
-    /** Dismisses the top open dialog, as Escape does; with an id, only while that dialog is on top. */
-    dismiss(id?: string) {
-      ctx.dispatch({ type: "dismiss", id })
+      ctx.close(id)
     },
   }
 }

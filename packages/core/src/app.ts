@@ -9,7 +9,9 @@ export interface Info {
   readonly channel: string
 }
 
-export class Service extends Context.Service<Service, Info>()("@opencode/App") {}
+export const Metadata = Context.Reference<Info>("@opencode/App", {
+  defaultValue: () => make(),
+})
 
 export function make(input: Partial<Info> = {}): Info {
   return {
@@ -23,9 +25,9 @@ export function useragent(app: Info) {
   return `opencode/${app.channel}/${app.version}/${app.name}`
 }
 
-export const layer = (input?: Partial<Info>) => Layer.succeed(Service, make(input))
+export const layer = (input?: Partial<Info>) => Layer.succeed(Metadata, make(input))
 
 export const configured = (input?: Partial<Info>) =>
-  makeGlobalNode({ service: Service, layer: layer(input), deps: [] })
+  makeGlobalNode({ service: Metadata, layer: layer(input), deps: [] })
 
 export const node = configured()

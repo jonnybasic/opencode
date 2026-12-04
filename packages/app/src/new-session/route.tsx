@@ -8,11 +8,10 @@ import { ModelsProvider } from "@/providers/models/models"
 import { ComposerPersistenceProvider } from "@/composer/persistence"
 import { ServerProvider, useServer } from "@/runtime/server/current"
 import { ServerConnection } from "@/runtime/server/registry"
-import { isServerIncompatible } from "@/runtime/server/health-machine"
 import { useTabs, type DraftTab } from "@/shell/tabs/tabs"
 import { SessionUIProvider } from "@/shell/routes/session-ui-provider"
 import NewSession from "@/new-session/screen"
-import { ServerSignedOutPanel, ServerUnavailablePanel } from "@/session/server-unavailable-panel"
+import { IncompatibleServerPanel } from "@/session/incompatible-server-panel"
 import { ErrorPage } from "@/shell/errors/error"
 import { SessionPanelFrame, SessionRouteFrame } from "@/session/session-frame"
 
@@ -39,16 +38,7 @@ function ResolvedDraftRoute(props: { draft: DraftTab }) {
     <Show when={`${props.draft.server}\0${props.draft.directory}`} keyed>
       <Show when={conn()} keyed>
         {(conn) => (
-          <ServerProvider
-            conn={conn}
-            signedOut={
-              <SessionRouteFrame padded>
-                <SessionPanelFrame raised>
-                  <ServerSignedOutPanel conn={conn} />
-                </SessionPanelFrame>
-              </SessionRouteFrame>
-            }
-          >
+          <ServerProvider conn={conn}>
             <ResolvedDraftContent draft={props.draft} />
           </ServerProvider>
         )}
@@ -63,12 +53,11 @@ function ResolvedDraftContent(props: { draft: DraftTab }) {
 
   return (
     <Show
-      when={!isServerIncompatible(server.health)}
+      when={!server.health?.incompatible}
       fallback={
         <SessionRouteFrame padded>
           <SessionPanelFrame raised>
-            <ServerUnavailablePanel
-              reason="incompatible"
+            <IncompatibleServerPanel
               onClose={() => {
                 const index = tabs.store.findIndex((tab) => tab.type === "draft" && tab.draftID === props.draft.draftID)
 

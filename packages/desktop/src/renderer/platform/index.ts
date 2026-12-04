@@ -1,10 +1,9 @@
 import type { Platform } from "@opencode/app/desktop"
 import type { ElectronAPI } from "../api-types"
-import { setPinchZoomEnabled, setZoomLevel, webviewZoom, zoomLevel } from "../window/zoom"
+import { setPinchZoomEnabled, webviewZoom } from "../window/zoom"
 import { windowFullscreen } from "../window/fullscreen"
 import { DragCancelEvent } from "../../shared/ipc-transport"
-import { createPluginBridge } from "../plugins"
-import { onDeepLinks } from "../startup/deep-links"
+import { createExtensionBridge } from "../extensions"
 import { createDesktopFiles } from "./files"
 import { createDesktopMenuAction } from "./menu"
 import { createDesktopNotify } from "./notifications"
@@ -29,26 +28,16 @@ export function createDesktopPlatform(api: ElectronAPI, windowState: DesktopWind
     setForceFocus: (enabled) => api.setForceFocus(enabled),
     recordFatalRendererError: (error) => api.recordFatalRendererError(error),
     restart: async () => api.relaunch(),
-    ...createDesktopNotify(api, os),
-    onSystemResume: (callback) => api.onSystemResumed(callback),
-    requestAttention: () => api.requestAttention(),
+    notify: createDesktopNotify(api),
     fetch: (input, init) => {
       if (input instanceof Request) return fetch(input)
 
       return fetch(input, init)
     },
     webviewZoom,
-    zoomLevel,
-    setZoomLevel,
     windowFullscreen,
-    requestMicrophone: () => api.requestMicrophone(),
-    setVoiceCallActive: (active) => api.setVoiceCallActive(active),
-    setTrafficLightsPosition: (position) => api.setTrafficLightsPosition(position),
     getPinchZoomEnabled: () => api.getPinchZoomEnabled(),
     setPinchZoomEnabled,
-    getSpellcheckEnabled: () => api.getSpellcheckEnabled(),
-    setSpellcheckEnabled: (enabled) => api.setSpellcheckEnabled(enabled),
-    onDeepLinks,
     onDragCancel: (callback) => {
       window.addEventListener(DragCancelEvent, callback)
 
@@ -58,7 +47,7 @@ export function createDesktopPlatform(api: ElectronAPI, windowState: DesktopWind
     checkAppExists: async (appName) => {
       return api.checkAppExists(appName)
     },
-    plugins: createPluginBridge(),
+    extensions: createExtensionBridge(),
   }
 }
 

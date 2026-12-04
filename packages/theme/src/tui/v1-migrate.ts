@@ -4,12 +4,12 @@ import type { BaseThemeDefinition, HueDefinition, Mode, ThemeDefinition, ThemeDo
 import { HueStep } from "./schema.js"
 import type { Theme, ThemeV1Json } from "./v1.js"
 
-export type ThemeColor = Exclude<keyof Theme, "thinkingOpacity" | "_hasSelectedListItemText">
+type ThemeColor = Exclude<keyof Theme, "thinkingOpacity" | "_hasSelectedListItemText">
 type ChromaticHue = "red" | "orange" | "yellow" | "green" | "cyan" | "blue" | "purple"
 type V1HueToken = "secondary" | "accent" | "success" | "warning" | "primary" | "error" | "info"
 
-export const chromaticHues: readonly ChromaticHue[] = ["red", "orange", "yellow", "green", "cyan", "blue", "purple"]
-export const categoricalTokens: readonly V1HueToken[] = [
+const chromaticHues: readonly ChromaticHue[] = ["red", "orange", "yellow", "green", "cyan", "blue", "purple"]
+const categoricalTokens: readonly V1HueToken[] = [
   "secondary",
   "accent",
   "success",
@@ -70,12 +70,12 @@ export function migrateV1(theme: ThemeV1Json): ThemeDocument {
   }
 }
 
-export function base(definition: ThemeDefinition): BaseThemeDefinition {
+function base(definition: ThemeDefinition): BaseThemeDefinition {
   const { hue: _, ...base } = definition
   return base
 }
 
-export function detectMode(theme: Theme): Mode {
+function detectMode(theme: Theme): Mode {
   return luminance(theme.text) > luminance(theme.background) ? "dark" : "light"
 }
 
@@ -217,26 +217,14 @@ function migrateMode(theme: Theme, mode: Mode): ThemeDefinition {
     },
     "@dialog": {
       background: {
-        base: dialogBackground(theme),
+        base: "$background.raised.base",
         action: { primary: { $hovered: "$background.raised.high" } },
       },
     },
   })
 }
 
-// Dialogs float over the session, so a see-through panel would let the content underneath show through them.
-// Fall back to the first visible surface color, made opaque.
-export function dialogBackground(theme: Theme) {
-  if (theme.backgroundPanel.a === 1) return "$background.raised.base"
-  const visible = [theme.backgroundPanel, theme.backgroundMenu, theme.backgroundElement, theme.background].find(
-    (color) => color.a > 0,
-  )
-  if (!visible) return luminance(theme.text) > 0.5 ? "#000000" : "#ffffff"
-  const [red, green, blue] = visible.toInts()
-  return hexInts(red, green, blue, 255)
-}
-
-export function referenceHues(theme: ThemeDefinition): ThemeDefinition {
+function referenceHues(theme: ThemeDefinition): ThemeDefinition {
   const definitions = theme.hue as Record<string, string | Partial<Record<HueStep, string>>> | undefined
   if (!definitions) return theme
   const scales = new Map<string, Partial<Record<HueStep, string>>>()
@@ -285,7 +273,7 @@ export function referenceHues(theme: ThemeDefinition): ThemeDefinition {
   ) as ThemeDefinition
 }
 
-export function inferHues(theme: Theme) {
+function inferHues(theme: Theme) {
   const colors: readonly [V1HueToken, RGBA][] = [
     ["accent", theme.accent],
     ["success", theme.success],
@@ -349,7 +337,7 @@ function ambiguous(color: RGBA, chroma = toOklch(color).c) {
   return color.toInts()[3] === 0 || chroma < minimumChroma
 }
 
-export function resolveV1(theme: ThemeV1Json, mode: "dark" | "light"): Theme {
+function resolveV1(theme: ThemeV1Json, mode: "dark" | "light"): Theme {
   const defs = theme.defs ?? {}
 
   function resolveColor(value: unknown, chain: string[] = []): RGBA {
@@ -387,7 +375,7 @@ export function resolveV1(theme: ThemeV1Json, mode: "dark" | "light"): Theme {
   } as Theme
 }
 
-export function selectedForeground(theme: Theme, background: RGBA) {
+function selectedForeground(theme: Theme, background: RGBA) {
   if (theme._hasSelectedListItemText) return theme.selectedListItemText
   if (theme.background.a !== 0) return theme.background
   return 0.299 * background.r + 0.587 * background.g + 0.114 * background.b > 0.5
@@ -462,12 +450,12 @@ function interpolate(first: RGBA, second: RGBA, amount: number) {
   return alpha === 255 ? generated : `${generated}${byte(alpha)}`
 }
 
-export function toOklch(color: RGBA) {
+function toOklch(color: RGBA) {
   const [red, green, blue] = color.toInts()
   return rgbToOklch(red / 255, green / 255, blue / 255)
 }
 
-export function hex(color: RGBA) {
+function hex(color: RGBA) {
   return hexInts(...color.toInts())
 }
 
@@ -475,7 +463,7 @@ function hexInts(r: number, g: number, b: number, a: number) {
   return `#${byte(r)}${byte(g)}${byte(b)}${a === 255 ? "" : byte(a)}`
 }
 
-export function byte(value: number) {
+function byte(value: number) {
   return value.toString(16).padStart(2, "0")
 }
 

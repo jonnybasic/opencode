@@ -76,16 +76,11 @@ function resolveExpandedTheme(definition: ThemeDefinition): ResolvedTheme {
     ...resolveView(tokens, hue, categorical, hueSteps),
     surface: (name) => views[name],
   })
-  const dialog = definition["@dialog"]
-  const dialogTokens = dialog ? contextualize(base, tokens(dialog)) : base
-  views.dialog = view(dialogTokens)
-  // The footer override layers on the dialog surface, so footers keep every dialog token they don't override.
-  const footer = dialog?.["@footer"]
-  views["dialog.footer"] = footer ? view(contextualize(dialogTokens, footer)) : views.dialog
+  views.dialog = definition["@dialog"] ? view(contextualize(base, definition["@dialog"])) : view(base)
   return view(base)
 }
 
-function tokens(definition: ThemeTokensDefinition): ThemeTokensDefinition {
+function tokens(definition: ThemeDefinition): ThemeTokensDefinition {
   return {
     text: definition.text,
     background: definition.background,

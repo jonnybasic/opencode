@@ -1,5 +1,7 @@
-import { createEffect, createSignal } from "solid-js"
-import { Popover, type PopoverProps } from "./popover"
+// @ts-nocheck
+import { createSignal } from "solid-js"
+import * as mod from "./popover"
+import { create } from "../storybook/scaffold"
 
 const docs = `### Overview
 Composable popover with optional title, description, and close button.
@@ -24,31 +26,24 @@ Use for small contextual details; avoid long forms.
 
 `
 
-export default {
+const story = create({
   title: "UI/Popover",
-  id: "components-popover",
-  component: Popover,
+  mod,
   args: {
     trigger: "Open popover",
     title: "Popover",
     description: "Optional description",
     defaultOpen: true,
-    portal: true,
     children: "Popover content",
   },
-  render: (props: PopoverProps) => {
-    const [open, setOpen] = createSignal(props.defaultOpen)
-    createEffect(() => setOpen(props.defaultOpen))
+})
 
-    return <Popover {...props} open={open()} onOpenChange={setOpen} />
-  },
+export default {
+  title: "UI/Popover",
+  id: "components-popover",
+  component: story.meta.component,
   tags: ["autodocs"],
   parameters: {
-    gridPreview: () => (
-      <Popover trigger="Open popover" title="Popover" portal={false} defaultOpen>
-        Popover content
-      </Popover>
-    ),
     docs: {
       description: {
         component: docs,
@@ -57,12 +52,12 @@ export default {
   },
 }
 
-export const Basic = {}
+export const Basic = story.Basic
 
 export const NoHeader = {
   args: {
-    title: "",
-    description: "",
+    title: undefined,
+    description: undefined,
     children: "Popover body only",
   },
 }
@@ -75,10 +70,19 @@ export const Inline = {
 }
 
 export const Controlled = {
-  args: {
-    trigger: "Toggle popover",
-    title: "Controlled",
-    description: "Open state is controlled",
-    children: "Controlled content",
+  render: () => {
+    const [open, setOpen] = createSignal(true)
+
+    return (
+      <mod.Popover
+        open={open()}
+        onOpenChange={setOpen}
+        trigger="Toggle popover"
+        title="Controlled"
+        description="Open state is controlled"
+      >
+        Controlled content
+      </mod.Popover>
+    )
   },
 }

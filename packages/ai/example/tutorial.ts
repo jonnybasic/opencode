@@ -1,9 +1,7 @@
 import { Config, Effect, Formatter, Schema, Stream } from "effect"
-import { HttpClientResponse } from "effect/http"
 import { NodeFileSystem } from "@effect/platform-node"
-import { ai, AIClient, Media, Message, ProviderID, ToolRuntime } from "@opencode/ai/effect"
-import { tool } from "@opencode/ai/effect"
-import { Route, Auth, Endpoint, Framing, Protocol, RequestExecutor } from "@opencode/ai/route"
+import { AIClient, Image, LLM, LLMRequest, Media, Message, ProviderID, Tool, ToolRuntime } from "@opencode/ai"
+import { Route, Auth, Endpoint, Framing, Protocol } from "@opencode/ai/route"
 import { OpenAI } from "@opencode/ai/providers"
 
 /**
@@ -11,10 +9,7 @@ import { OpenAI } from "@opencode/ai/providers"
  *
  * Run from `packages/ai` with an OpenAI key in the environment:
  *
- *   OPENAI_API_KEY=... bun example/tutorial.ts [example]
- *
- * where `example` is one of the keys of `examples` at the bottom (default
- * `tools`). The `fake` example runs offline and needs no key.
+ *   OPENAI_API_KEY=... bun example/tutorial.ts
  *
  * The file is intentionally written as a normal TypeScript program. You can
  * hover imports and local values to see how the public API is typed.
@@ -28,7 +23,7 @@ const apiKey = Config.Redacted("OPENAI_API_KEY")
 // image generation.
 const openai = OpenAI.configure({
   apiKey,
-  maxTokens: 160,
+  generation: { maxTokens: 160 },
   providerOptions: {
     store: false,
   },
@@ -40,8 +35,8 @@ const model = openai.responses("gpt-4o-mini")
 //
 // Options can live on both the configured route/provider facade and the request:
 //
-//   - `maxTokens`, `temperature`, `topP`, `topK`, penalties, `seed` and `stop`:
-//     common controls set at the top level.
+//   - `generation`: common controls such as max tokens, temperature, topP/topK,
+//     penalties, seed, and stop sequences.
 //   - `promptCacheKey`: stable cache affinity for protocols that support it.
 //   - `providerOptions`: model-typed provider-native behavior. For example,
 //     OpenAI store behavior, Anthropic thinking, Gemini thinking config, or
@@ -50,19 +45,18 @@ const model = openai.responses("gpt-4o-mini")
 //     and query params. Prefer typed `providerOptions` when a field is stable.
 //
 // Route/provider options are defaults. Request options override them for this call.
-const request = ai.request({
+const request = LLM.request({
   model,
   system: "You are concise and practical.",
   prompt: "Tell me a joke",
-  maxTokens: 80,
-  temperature: 0.7,
+  generation: { maxTokens: 80, temperature: 0.7 },
   promptCacheKey: "tutorial-joke",
 })
 
 // 3. `generate` sends the request and collects the event stream into one
 // response object. `response.text` is the collected text output.
 const generateOnce = Effect.gen(function* () {
-  const response = yield* ai.generate(request)
+  const response = yield* LLM.generate(request)
 
   console.log("\n== generate ==")
   console.log("generated text:", response.text)
@@ -71,7 +65,7 @@ const generateOnce = Effect.gen(function* () {
 
 // 4. `stream` exposes provider output as common `LLMEvent`s for UIs that want
 // incremental text, reasoning, tool input, usage, or finish events.
-const streamText = ai.stream(request).pipe(
+const streamText = LLM.stream(request).pipe(
   Stream.tap((event) =>
     Effect.sync(() => {
       if (event.type === "text-delta") process.stdout.write(`\ntext: ${event.text}`)
@@ -87,25 +81,23 @@ const streamText = ai.stream(request).pipe(
 // 5. Tools are typed with Effect Schema. Provider turns remain explicit:
 // advertise definitions on the request, stream one turn, dispatch local calls,
 // then persist/build follow-up history in the enclosing product flow.
-const tools = [
-  tool({
-    name: "get_weather",
+const tools = {
+  get_weather: Tool.make({
     description: "Get current weather for a city.",
-    input: Schema.Struct({ city: Schema.String }),
+    parameters: Schema.Struct({ city: Schema.String }),
     success: Schema.Struct({ forecast: Schema.String }),
     execute: (input) => Effect.succeed({ forecast: `${input.city}: sunny, 72F` }),
   }),
-]
+}
 
 const streamWithTools = Effect.gen(function* () {
-  const request = ai.request({
+  const request = LLM.request({
     model,
     prompt: "Use get_weather for San Francisco, then answer in one sentence.",
-    maxTokens: 80,
-    temperature: 0,
-    tools,
+    generation: { maxTokens: 80, temperature: 0 },
+    tools: Tool.toDefinitions(tools),
   })
-  const events = Array.from(yield* ai.stream(request).pipe(Stream.runCollect))
+  const events = Array.from(yield* LLM.stream(request).pipe(Stream.runCollect))
   for (const event of events) {
     if (event.type === "tool-call") console.log("tool call", event.name, event.input)
     if (event.type === "text-delta") process.stdout.write(event.text)
@@ -115,20 +107,20 @@ const streamWithTools = Effect.gen(function* () {
 
     // A durable agent would persist these messages before starting another
     // raw model turn. This tutorial keeps the boundary visible instead.
-    const followUp = {
-      ...request,
+    const followUp = LLMRequest.update(request, {
       messages: [
         ...request.messages,
         Message.assistant([event]),
         Message.tool({ ...event, result: dispatched.result }),
       ],
-    }
+    })
     console.log("follow-up history messages:", followUp.messages.length)
   }
 })
 
-// 6. `schema` asks for structured output. It forces a hidden tool call, so the
-// same call site works across providers, and decodes its input into `object`.
+// 6. `generateObject` is the structured-output helper. It forces a synthetic
+// tool call internally, so the same call site works across providers instead of
+// depending on provider-specific JSON mode flags.
 const WeatherReport = Schema.Struct({
   city: Schema.String,
   forecast: Schema.String,
@@ -136,25 +128,24 @@ const WeatherReport = Schema.Struct({
 })
 
 const generateStructuredObject = Effect.gen(function* () {
-  const response = yield* ai.generate({
+  const response = yield* LLM.generateObject({
     model,
     system: "Return only structured weather data.",
     prompt: "Give me today's weather for San Francisco.",
     schema: WeatherReport,
-    maxTokens: 120,
-    temperature: 0,
+    generation: { maxTokens: 120, temperature: 0 },
   })
 
-  console.log("\n== structured output ==")
+  console.log("\n== generateObject ==")
   console.log(Formatter.formatJson(response.object, { space: 2 }))
 })
 
 // If the shape is only known at runtime, pass raw JSON Schema instead. The
 // `.object` type is `unknown`; callers that need static types should validate it.
-const generateDynamicObject = ai.generate({
+const generateDynamicObject = LLM.generateObject({
   model,
   prompt: "Extract the city and forecast from: San Francisco is sunny.",
-  schema: {
+  jsonSchema: {
     type: "object",
     properties: {
       city: { type: "string" },
@@ -187,7 +178,7 @@ const FakeProtocol = Protocol.make<FakeBody, string, string, void>({
       Effect.succeed({
         model: request.model.id,
         input: request.messages
-          .flatMap((message) => [...message.content])
+          .flatMap((message) => message.content)
           .filter((part) => part.type === "text")
           .map((part) => part.text)
           .join("\n"),
@@ -197,7 +188,7 @@ const FakeProtocol = Protocol.make<FakeBody, string, string, void>({
     event: Schema.String,
     initial: () => undefined,
     step: (_, frame) => Effect.succeed([undefined, [{ type: "text-delta", id: "text-0", text: frame }]] as const),
-    onHalt: () => Effect.succeed([{ type: "finish", reason: { normalized: "stop" } }]),
+    onHalt: () => [{ type: "finish", reason: { normalized: "stop" } }],
   },
 })
 
@@ -222,63 +213,37 @@ const FakeEcho = {
   }),
 }
 
-// 7. Run the fake provider offline. `RequestExecutor.middleware` sees every HTTP
-// request before it is sent; here it answers with two SSE frames instead of
-// calling the network.
-const fakeExecutor = RequestExecutor.middleware((request) =>
-  Effect.succeed(
-    HttpClientResponse.fromWeb(
-      request,
-      new Response("data: hello\n\ndata: from fake-echo\n\n", { headers: { "content-type": "text/event-stream" } }),
-    ),
-  ),
-)
-
-const generateFake = Effect.gen(function* () {
-  const response = yield* ai.generate({ model: FakeEcho.configure().model("echo-1"), prompt: "Say hello." })
-  console.log("\n== fake provider ==")
-  console.log("generated text:", response.text)
-})
-
 // 8. Image generation uses the same facade and the same request/generate shape.
-// `response.images[0]` is a `Media.Asset`: bytes decode lazily and are cached, and
+// `response.image` is a `Media.Asset`: bytes decode lazily and are cached, and
 // `Media.write` persists them through the Effect `FileSystem`.
 const generateImage = Effect.gen(function* () {
-  const response = yield* ai.image.generate({
+  const response = yield* Image.generate({
     model: openai.image("gpt-image-1-mini"),
     prompt: "A flat black circle centered on a plain white background.",
-    aspect: "1:1",
-    // Exact pixel sizes and output formats are provider options.
-    providerOptions: { quality: "low", outputFormat: "jpeg" },
+    size: "1024x1024",
+    format: "jpeg",
+    providerOptions: { quality: "low" },
   })
 
   console.log("\n== image ==")
-  console.log("media type:", response.images[0].mediaType)
-  console.log("bytes:", (yield* response.images[0].bytes()).byteLength)
+  console.log("media type:", response.image.mediaType)
+  console.log("bytes:", (yield* response.image.bytes()).byteLength)
   console.log("usage", Formatter.formatJson(response.usage, { space: 2 }))
-  yield* Media.write(response.images[0], "tutorial-image.jpg").pipe(Effect.provide(NodeFileSystem.layer))
+  yield* Media.write(response.image, "tutorial-image.jpg").pipe(Effect.provide(NodeFileSystem.layer))
 })
 
 // Provide every modality client and the HTTP request executor once with
-// `AIClient.layer`; `AIClient.layerWith(executor)` swaps the executor, as the
-// fake example does. One example runs at a time so the tutorial does not spend
-// tokens on every path.
-const examples: Record<string, Effect.Effect<void, unknown, AIClient.Services>> = {
-  generate: generateOnce,
-  stream: streamText,
-  tools: streamWithTools,
-  object: generateStructuredObject,
-  "dynamic-object": generateDynamicObject.pipe(
-    Effect.andThen((response) => Effect.sync(() => console.log(response.object))),
-  ),
-  image: generateImage,
-  fake: generateFake,
-}
+// `AIClient.layer` (`AIClient.layerWith(executor)` swaps the executor). Keep one
+// path enabled at a time so the tutorial can demonstrate generate, stream, or
+// tool-loop behavior without spending tokens on every example.
 
-const name = process.argv[2] ?? "tools"
-if (!Object.hasOwn(examples, name))
-  throw new Error(`Unknown example ${name}; pick one of ${Object.keys(examples).join(", ")}`)
+const program = Effect.gen(function* () {
+  // yield* generateOnce
+  // yield* streamText
+  // yield* generateStructuredObject
+  // yield* generateDynamicObject.pipe(Effect.andThen((response) => Effect.sync(() => console.log(response.object))))
+  // yield* generateImage
+  yield* streamWithTools
+}).pipe(Effect.provide(AIClient.layer))
 
-Effect.runPromise(
-  examples[name].pipe(Effect.provide(name === "fake" ? AIClient.layerWith(fakeExecutor) : AIClient.layer)),
-)
+Effect.runPromise(program)

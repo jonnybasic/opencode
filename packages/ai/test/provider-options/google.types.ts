@@ -1,15 +1,15 @@
-import { ai } from "../../src/effect.js"
+import { LLM } from "../../src/index.js"
 import { Google } from "../../src/providers.js"
 
 const model = Google.provider.model("gemini-2.5-pro")
 
-ai.request({
+LLM.request({
   model,
   prompt: "Hello",
   providerOptions: { thinkingConfig: { thinkingBudget: 1024 } },
 })
 
-ai.request({
+LLM.request({
   model,
   prompt: "Hello",
   providerOptions: {
@@ -18,7 +18,7 @@ ai.request({
   },
 })
 
-ai.request({
+LLM.request({
   model,
   prompt: "Hello",
   providerOptions: {
@@ -29,14 +29,14 @@ ai.request({
   },
 })
 
-ai.request({
+LLM.request({
   model,
   prompt: "Hello",
   // @ts-expect-error Gemini thinking budgets must be numeric.
   providerOptions: { thinkingConfig: { thinkingBudget: "large" } },
 })
 
-ai.request({
+LLM.request({
   model,
   prompt: "Hello",
   providerOptions: { thinkingConfig: { thinkingLevel: "maximum" } },

@@ -1,16 +1,17 @@
 import type { ProviderPackage } from "../provider-package.js"
 import { GoogleInteractions } from "../protocols/google-interactions.js"
 import { Auth } from "../route/auth.js"
-import { Route } from "../route/client.js"
+import { Route, type RouteDefaultsInput } from "../route/client.js"
 import { Endpoint } from "../route/endpoint.js"
-import { ProviderConfigurationError, ProviderID, type ModelID, type RequestOptions } from "../schema/index.js"
+import { Framing } from "../route/framing.js"
+import { ProviderConfigurationError, ProviderID, type ModelID } from "../schema/index.js"
 import { GoogleVertexShared } from "./google-vertex-shared.js"
 
 export type GoogleInteractionsOptionsInput = GoogleInteractions.OptionsInput
 
 export const id = ProviderID.make("google-vertex")
 
-export type Config = RequestOptions &
+export type Config = RouteDefaultsInput &
   GoogleVertexShared.ApiKeyOptions & {
     readonly baseURL?: string
     readonly location?: string
@@ -40,7 +41,7 @@ const route = Route.make({
     const serviceTier = request.providerOptions?.serviceTier
     return typeof serviceTier === "string" ? { "x-vertex-ai-llm-shared-request-type": serviceTier } : {}
   },
-  transport: GoogleInteractions.transport,
+  framing: Framing.sse,
 })
 
 export const routes = [route]
@@ -83,9 +84,9 @@ export const provider = {
   configure,
 }
 
-export const model: ProviderPackage.Model<Settings, GoogleInteractions.ProviderOptionsInput> = (
+export const model: ProviderPackage.Definition<Settings, GoogleInteractions.ProviderOptionsInput>["model"] = (
   modelID,
-  { accessToken, apiKey, baseURL, body, headers, location, project, ...providerOptions }: Settings = {},
+  { accessToken, apiKey, baseURL, body, headers, location, project, ...providerOptions },
 ) => {
   if (apiKey !== undefined && accessToken !== undefined)
     throw new ProviderConfigurationError({

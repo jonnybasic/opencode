@@ -2,16 +2,9 @@ export * as Shutdown from "./shutdown"
 
 import { Context, Effect, Layer } from "effect"
 
-/** Something the app stops before it exits, and starts again when a restart handoff fails. */
-export interface Participant {
-  readonly stop: Effect.Effect<void>
-  readonly resume: Effect.Effect<void>
-}
-
 export interface Interface {
-  readonly add: (participant: Participant) => Effect.Effect<() => void>
-  readonly stop: Effect.Effect<void>
-  readonly resume: Effect.Effect<void>
+  readonly add: (effect: Effect.Effect<void>) => Effect.Effect<() => void>
+  readonly run: Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("opencode/desktop/Shutdown") {}
@@ -19,20 +12,20 @@ export class Service extends Context.Service<Service, Interface>()("opencode/des
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const participants = new Set<Participant>()
+    const effects = new Set<Effect.Effect<void>>()
 
-    const each = (step: (participant: Participant) => Effect.Effect<void>) =>
-      Effect.suspend(() => Effect.forEach(participants, step, { concurrency: "unbounded", discard: true }))
+    const run = yield* Effect.cached(
+      Effect.suspend(() => Effect.forEach(effects, (effect) => effect, { concurrency: "unbounded", discard: true })),
+    )
 
     return Service.of({
-      add: (participant) =>
+      add: (effect) =>
         Effect.sync(() => {
-          participants.add(participant)
+          effects.add(effect)
 
-          return () => participants.delete(participant)
+          return () => effects.delete(effect)
         }),
-      stop: each((participant) => participant.stop),
-      resume: each((participant) => participant.resume),
+      run,
     })
   }),
 )

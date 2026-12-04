@@ -2,32 +2,31 @@ import { Effect, Stream } from "effect"
 import { LLMClient } from "../../src/route.js"
 import {
   LLMEvent,
-  type LLMRequest,
+  LLMRequest,
   Message,
-  type AssistantMessage,
+  type ContentPart,
   type ProviderMetadata,
   type ToolCallPart,
   ToolResultPart,
   type Usage,
 } from "../../src/schema/index.js"
-import { type Tool, toDefinitions } from "../../src/tool.js"
+import { type Tools, toDefinitions } from "../../src/tool.js"
 import { ToolRuntime } from "../../src/tool-runtime.js"
 
-interface RunOptions {
+interface RunOptions<T extends Tools> {
   readonly request: LLMRequest
-  readonly tools: ReadonlyArray<Tool>
+  readonly tools: T
   readonly maxSteps?: number
 }
 
 /** Test-owned continuation loop. Production callers must own durable history. */
-export const runTools = (options: RunOptions) =>
+export const runTools = <T extends Tools>(options: RunOptions<T>) =>
   Stream.unwrap(
     Effect.gen(function* () {
-      const names = new Set(options.tools.map((tool) => tool.name))
-      let request = {
-        ...options.request,
+      const names = new Set(Object.keys(options.tools))
+      let request = LLMRequest.update(options.request, {
         tools: [...options.request.tools.filter((tool) => !names.has(tool.name)), ...toDefinitions(options.tools)],
-      }
+      })
       let usage: Usage | undefined
       const events: LLMEvent[] = []
 
@@ -54,8 +53,7 @@ export const runTools = (options: RunOptions) =>
           return Stream.fromIterable(events)
         }
 
-        request = {
-          ...request,
+        request = LLMRequest.update(request, {
           messages: [
             ...request.messages,
             Message.assistant(state.assistantContent),
@@ -68,7 +66,7 @@ export const runTools = (options: RunOptions) =>
               }),
             ),
           ],
-        }
+        })
       }
 
       return Stream.fromIterable(events)
@@ -82,7 +80,7 @@ const indexStep = (event: LLMEvent, index: number): LLMEvent => {
 }
 
 const stepState = (events: ReadonlyArray<LLMEvent>) => {
-  const assistantContent: Array<AssistantMessage["content"][number]> = []
+  const assistantContent: ContentPart[] = []
   const toolCalls: ToolCallPart[] = []
   let reason: Extract<LLMEvent, { type: "finish" }>["reason"] = { normalized: "unknown" }
   let usage: Usage | undefined
@@ -116,7 +114,7 @@ const stepState = (events: ReadonlyArray<LLMEvent>) => {
 }
 
 const appendText = (
-  content: Array<AssistantMessage["content"][number]>,
+  content: ContentPart[],
   type: "text" | "reasoning",
   text: string,
   providerMetadata?: ProviderMetadata,

@@ -20,13 +20,14 @@ test("unrelated plugin toggles preserve mounted Markdown blocks", async () => {
     {},
   ])
   await render(() => {
-    const renderBlock = createMarkdownRenderer(sources)
+    const renderNode = createMarkdownRenderer(sources)
     return (
       <markdown
         syntaxStyle={SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, output.renderer.nativeScene)}
-        renderBlock={renderBlock()}
+        renderNode={renderNode()}
         content={"A plain paragraph.\n\n```example\nFence content\n```"}
         streaming={false}
+        internalBlockMode="top-level"
       />
     )
   }, output.renderer)
@@ -60,18 +61,18 @@ test("effective mappings preserve identity through reordered and shadowed contri
         { example: first },
         { example: second, other: first },
       ])
-      const renderBlock = createMarkdownRenderer(sources)
-      const initial = renderBlock()
+      const renderNode = createMarkdownRenderer(sources)
+      const initial = renderNode()
 
       setSources([{ other: first, example: second }])
-      expect(renderBlock()).toBe(initial)
+      expect(renderNode()).toBe(initial)
       setSources([{ example: first }, { other: first, example: second }])
-      expect(renderBlock()).toBe(initial)
+      expect(renderNode()).toBe(initial)
 
       setSources([{ example: first, other: first }])
-      expect(renderBlock()).not.toBe(initial)
+      expect(renderNode()).not.toBe(initial)
       setSources([])
-      expect(renderBlock()).toBeUndefined()
+      expect(renderNode()).toBeUndefined()
     } finally {
       dispose()
     }
@@ -88,13 +89,14 @@ test("changing and removing a Markdown handler refreshes existing messages", asy
     { example: first },
   ])
   await render(() => {
-    const renderBlock = createMarkdownRenderer(sources)
+    const renderNode = createMarkdownRenderer(sources)
     return (
       <markdown
         syntaxStyle={SyntaxStyle.fromStyles({ default: { fg: "#ffffff" } }, output.renderer.nativeScene)}
-        renderBlock={renderBlock()}
+        renderNode={renderNode()}
         content={"```example\nFence content\n```"}
         streaming={false}
+        internalBlockMode="top-level"
       />
     )
   }, output.renderer)

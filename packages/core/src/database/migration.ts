@@ -2,15 +2,13 @@ export * as DatabaseMigration from "./migration.js"
 
 import { sql } from "drizzle-orm"
 import { Effect } from "effect"
-import type { SqlClient } from "effect/sql"
 import { supportsForeignKeyToggle } from "#sqlite"
-import { EffectDrizzleSqlite } from "./drizzle.js"
+import type { EffectDrizzleSqlite } from "./drizzle.js"
 import { migrations } from "./migration.gen.js"
-import legacyCredentials from "./migration/20260805200742_import_legacy_credentials.js"
 import schema from "./schema.gen.js"
 import { Global } from "@opencode/util/global"
 
-type Database = EffectDrizzleSqlite.EffectSQLiteDatabase & { readonly $client?: SqlClient.SqlClient }
+type Database = EffectDrizzleSqlite.EffectSQLiteDatabase
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 
 export type Migration = {
@@ -21,7 +19,7 @@ export type Migration = {
 
 // Not serialized here: the Database layer holds a lock scoped to the database
 // it is bootstrapping, since two instances over one file must not race.
-export function apply(db: Database, options = { legacyCredentials: true }) {
+export function apply(db: Database) {
   return Effect.gen(function* () {
     // OpenCode owns the unprefixed table namespace. Embedders sharing this
     // database may own underscore-prefixed tables, which bootstrap ignores.
@@ -36,7 +34,6 @@ export function apply(db: Database, options = { legacyCredentials: true }) {
     yield* db.transaction((tx) =>
       Effect.gen(function* () {
         yield* schema.up(tx)
-        if (options.legacyCredentials) yield* legacyCredentials.up(tx)
         yield* tx.run(
           sql`CREATE TABLE ${sql.identifier("migration")} (id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL)`,
         )
@@ -125,13 +122,10 @@ export function applyOnly(db: Database, input: Migration[]) {
           : Effect.gen(function* () {
               // Durable Object SQLite rejects the foreign_keys toggle; the closest
               // allowlisted relaxation is deferring enforcement to transaction commit.
-              const toggleForeignKeys =
-                supportsForeignKeyToggle &&
-                !(db.$client !== undefined && EffectDrizzleSqlite.managesTransactionsNatively(db.$client))
-              const relaxForeignKeys = toggleForeignKeys
+              const relaxForeignKeys = supportsForeignKeyToggle
                 ? db.run(sql`PRAGMA foreign_keys = OFF`)
                 : db.run(sql`PRAGMA defer_foreign_keys = ON`)
-              const restoreForeignKeys = toggleForeignKeys
+              const restoreForeignKeys = supportsForeignKeyToggle
                 ? Effect.asVoid(db.run(sql`PRAGMA foreign_keys = ON`))
                 : Effect.void
               yield* relaxForeignKeys

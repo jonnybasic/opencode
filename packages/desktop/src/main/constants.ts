@@ -1,5 +1,6 @@
 import { app } from "electron"
-import { resolveIdentity, type Channel } from "./identity"
+
+type Channel = "local" | "dev" | "beta" | "prod"
 
 const raw = import.meta.env.OPENCODE_CHANNEL
 
@@ -7,10 +8,19 @@ export const CHANNEL: Channel = raw === "local" || raw === "dev" || raw === "bet
 
 export const VERSION = app.isPackaged ? app.getVersion() : (process.env.OPENCODE_VERSION ?? app.getVersion())
 
-const identity = resolveIdentity(CHANNEL, app.isPackaged)
+const appNames: Record<string, string> = {
+  dev: "OpenCode Dev",
+  beta: "OpenCode Beta",
+  prod: "OpenCode",
+}
 
-export const APP_NAME = identity.appName
+const appIDs: Record<string, string> = {
+  dev: "ai.opencode.desktop.dev",
+  beta: "ai.opencode.desktop.beta",
+  prod: "ai.opencode.desktop",
+}
 
-export const APP_ID = identity.appID
+// Local renderer/server mode keeps the dev application identity.
+export const APP_NAME = app.isPackaged ? appNames[CHANNEL] : "OpenCode Dev"
 
-export const APP_USER_MODEL_ID = identity.appUserModelID
+export const APP_ID = app.isPackaged ? appIDs[CHANNEL] : "ai.opencode.desktop.dev"

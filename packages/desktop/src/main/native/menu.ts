@@ -4,7 +4,7 @@ import {
   DESKTOP_MENU,
   desktopMenuKey,
   desktopMenuVisible,
-  desktopMenuWithPlugins,
+  desktopMenuWithExtensions,
   type DesktopMenu,
   type DesktopMenuEntry,
   type DesktopMenuRole,
@@ -13,25 +13,17 @@ import { MenuCommandTriggered } from "../../shared/ipc-rpc/events"
 import { emitIpcEvent } from "../ipc-events"
 
 import { runDesktopMenuAction } from "./menu-actions"
-import {
-  createMenuState,
-  selectMenuActionWindow,
-  transitionMenu,
-  type MenuEvent,
-  type MenubarProvider,
-} from "./menu-machine"
 import { nativeT } from "./translations"
 
 type Deps = {
-  /** The window a menu command goes to; the renderer decides what it does there. */
-  commandWindow: () => BrowserWindow | null
+  trigger: (id: string) => void
   installCli: () => void
   createWindow: () => void
   openExternal: (url: string) => void
   relaunch: () => void
 }
 
-/** A GUI plugin's contribution to the native menu, already translated by the plugin. */
+/** A GUI extension's contribution to the native menu, already translated by the extension. */
 export type MenubarEntry = {
   readonly menu: string
   readonly id: string
@@ -42,37 +34,27 @@ export type MenubarEntry = {
   run(): void
 }
 
-const installation = { state: createMenuState<Deps>() }
+let menubar: () => readonly MenubarEntry[] = () => []
 
-function dispatch(event: MenuEvent<Deps>) {
-  const next = transitionMenu(installation.state, event)
-  installation.state = next.state
-  next.commands.forEach((command) => build(command.deps, command.provider))
-}
+let installed: Deps | undefined
 
 /** Contributions are read on every build; setting a provider rebuilds an installed menu. */
-export function setMenubarProvider(provider: MenubarProvider) {
-  dispatch({ type: "provider.changed", provider })
+export function setMenubarProvider(provider: () => readonly MenubarEntry[]) {
+  menubar = provider
+  refreshMenu()
 }
 
-/** Rebuilds an installed menu after its contributions or translations changed. */
+/** Rebuilds an installed menu after its contributions changed. */
 export function refreshMenu() {
-  dispatch({ type: "refreshed" })
+  if (installed) createMenu(installed)
 }
 
 export function createMenu(deps: Deps) {
-  dispatch({ type: "installed", deps })
-}
+  installed = deps
 
-/** Later contributions and translations no longer rebuild the menu. */
-export function disposeMenu() {
-  dispatch({ type: "disposed" })
-}
-
-function build(deps: Deps, provider: MenubarProvider) {
   if (process.platform !== "darwin") return
 
-  const extra = provider()
+  const extra = menubar()
 
   const template = DESKTOP_MENU.filter((menu) => desktopMenuVisible(menu, "macos")).map((menu) =>
     nativeMenu(
@@ -96,21 +78,22 @@ function build(deps: Deps, provider: MenubarProvider) {
   Menu.setApplicationMenu(built)
 }
 
-export function sendMenuCommand(win: BrowserWindow, id: string, accelerator: boolean) {
-  emitIpcEvent(win.webContents, new MenuCommandTriggered({ id, accelerator }))
+export function sendMenuCommand(win: BrowserWindow, id: string) {
+  emitIpcEvent(win.webContents, new MenuCommandTriggered({ id }))
 }
 
 function nativeMenu(menu: DesktopMenu, extra: readonly MenubarEntry[], deps: Deps): MenuItemConstructorOptions {
   if (menu.role && !extra.length) return { role: nativeRole(menu.role), label: nativeT(menu.labelKey) }
 
-  const items = desktopMenuWithPlugins(
+  const items = desktopMenuWithExtensions(
     (menu.items ?? [])
       .filter((entry) => desktopMenuVisible(entry, "macos"))
       .map((entry) => ({ key: desktopMenuKey(entry), entry })),
     extra,
   )
 
-  const options: MenuItemConstructorOptions = {
+  return {
+    ...(menu.role ? { role: nativeRole(menu.role) } : {}),
     label: nativeT(menu.labelKey),
     submenu: items.map((item) => {
       const entry = item.entry
@@ -121,21 +104,12 @@ function nativeMenu(menu: DesktopMenu, extra: readonly MenubarEntry[], deps: Dep
       return nativeItem(entry, deps)
     }),
   }
-
-  if (menu.role) options.role = nativeRole(menu.role)
-
-  return options
 }
 
 function nativeItem(entry: DesktopMenuEntry, deps: Deps): MenuItemConstructorOptions {
   if (entry.type === "separator") return { type: "separator" }
 
-  if (entry.role)
-    return {
-      role: nativeRole(entry.role),
-      label: entry.labelKey ? nativeT(entry.labelKey) : undefined,
-      accelerator: entry.accelerator?.macos,
-    }
+  if (entry.role) return { role: nativeRole(entry.role), label: entry.labelKey ? nativeT(entry.labelKey) : undefined }
 
   const item: MenuItemConstructorOptions = {
     label: entry.labelKey ? nativeT(entry.labelKey) : undefined,
@@ -144,25 +118,17 @@ function nativeItem(entry: DesktopMenuEntry, deps: Deps): MenuItemConstructorOpt
 
   if (entry.command) {
     const command = entry.command
-
-    item.click = (_item, _window, event) => {
-      const win = deps.commandWindow()
-
-      if (win) sendMenuCommand(win, command, !!event.triggeredByAccelerator)
-    }
+    item.click = () => deps.trigger(command)
   }
 
   if (entry.action) {
     const action = entry.action
-    item.click = () => {
-      const win = selectMenuActionWindow(BrowserWindow.getFocusedWindow(), BrowserWindow.getAllWindows())
-
-      runDesktopMenuAction(win, action, {
+    item.click = () =>
+      runDesktopMenuAction(BrowserWindow.getFocusedWindow(), action, {
         installCli: deps.installCli,
         createWindow: deps.createWindow,
         relaunch: deps.relaunch,
       })
-    }
   }
 
   if (entry.href) {
@@ -173,6 +139,6 @@ function nativeItem(entry: DesktopMenuEntry, deps: Deps): MenuItemConstructorOpt
   return item
 }
 
-function nativeRole(role: DesktopMenuRole): NonNullable<MenuItemConstructorOptions["role"]> {
-  return role
+function nativeRole(role: DesktopMenuRole) {
+  return role as NonNullable<MenuItemConstructorOptions["role"]>
 }

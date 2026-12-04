@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { CodeRenderable, MarkdownRenderable, RGBA, SyntaxStyle, TextRenderable, TreeSitterClient } from "@opentui/core"
+import { CodeRenderable, MarkdownRenderable, RGBA, SyntaxStyle, TreeSitterClient } from "@opentui/core"
 import { createTestRenderer } from "@opentui/core/testing"
 import { createMermaidMarkdownRenderer } from "../markdown.js"
 
@@ -70,7 +70,7 @@ flowchart LR
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -96,7 +96,7 @@ flowchart TD
   opencode --> modal[Modal workspaces]
 \`\`\``,
     syntaxStyle,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -116,7 +116,7 @@ flowchart LR
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -142,7 +142,7 @@ flowchart LR
 After`,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -166,7 +166,7 @@ flowchart LR
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -185,7 +185,8 @@ flowchart LR
 \`\`\``,
     syntaxStyle,
     streaming: true,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    internalBlockMode: "top-level",
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -222,7 +223,8 @@ flowchart TD
   C --> E[No marker found]
   E --> G[Project root is`,
     syntaxStyle,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    internalBlockMode: "top-level",
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -245,7 +247,7 @@ sequenceDiagram
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -270,7 +272,7 @@ sequenceDiagram
   B->>C: second
 \`\`\``,
     syntaxStyle,
-    renderBlock: createMermaidMarkdownRenderer(renderer, {
+    renderNode: createMermaidMarkdownRenderer(renderer, {
       compact: true,
       colors: { primary: "#ff0000" },
     }),
@@ -317,7 +319,7 @@ flowchart TB
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -325,10 +327,9 @@ flowchart TB
 
   const frame = testRenderer.captureCharFrame()
   const heading = frame.split("\n").find((line) => line.includes("Architecture"))
-  // The wide diagram does not scroll the heading beside it.
-  const title = markdown.getChildren().find((child) => child instanceof TextRenderable) as TextRenderable
+  const diagram = markdown.getChildren().find((child) => child instanceof CodeRenderable) as CodeRenderable
   expect(heading?.trimStart()).toStartWith("Architecture")
-  expect(title.scrollX).toBe(0)
+  expect(diagram.scrollX).toBe(0)
   expect(frame).toContain("Durable Object")
   expect(frame).not.toMatch(/<\/?i>|<br|events persist|mcp stdio/)
 })
@@ -342,7 +343,7 @@ flowchart LR
   A["per TURN<br/>fresh sandbox each turn"] --- B["per SESSION/thread<br/>one sandbox per Slack thread"] --- C["per REPO<br/>threads share a sandbox"] --- D["GLOBAL registry<br/>(upstream today: hardwired at boot)"]
 \`\`\``,
     syntaxStyle,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -368,7 +369,7 @@ stateDiagram-v2
   D --> [*]
 \`\`\``,
     syntaxStyle,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -391,7 +392,7 @@ stateDiagram-v2
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -412,7 +413,7 @@ stateDiagram-v2
   state Decision <<choice>>
 \`\`\``,
     syntaxStyle,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -436,7 +437,7 @@ timeline
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)
@@ -461,7 +462,7 @@ gitGraph
 \`\`\``,
     syntaxStyle,
     treeSitterClient,
-    renderBlock: createMermaidMarkdownRenderer(renderer),
+    renderNode: createMermaidMarkdownRenderer(renderer),
   })
 
   renderer.root.add(markdown)

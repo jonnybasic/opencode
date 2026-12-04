@@ -22,26 +22,21 @@ describe("integrationOptions", () => {
         integration({ id: "custom-z", name: "Zebra" }),
         integration({ id: "anthropic", name: "Anthropic" }),
         integration({ id: "opencode", name: "OpenCode Zen" }),
-        integration({
-          id: "opencode-go",
-          name: "OpenCode Go",
-          connections: [{ type: "credential", id: "go", label: "Go", method: "key" }],
-        }),
+        integration({ id: "opencode-go", name: "OpenCode Go" }),
       ]).map((item) => item.id),
-    ).toEqual(["opencode", "opencode-go", "openai", "anthropic", "mistral", "custom-z"])
+    ).toEqual(["opencode-go", "opencode", "openai", "anthropic", "mistral", "custom-z"])
   })
 
-  test("hides OpenCode Go until a Go key is saved", () => {
+  test("keeps MCP integrations above popular integrations without relying on their IDs", () => {
     expect(
       integrationOptions([
+        integration({ id: "openai", name: "OpenAI" }),
+        integration({ id: "linear", name: "Linear", metadata: { source: "mcp" } }),
+        integration({ id: "github", name: "GitHub", metadata: { source: "mcp" } }),
         integration({ id: "opencode", name: "OpenCode Zen" }),
-        integration({
-          id: "opencode-go",
-          name: "OpenCode Go",
-          connections: [{ type: "env", name: "OPENCODE_API_KEY" }],
-        }),
+        integration({ id: "opencode-go", name: "OpenCode Go" }),
       ]).map((item) => item.id),
-    ).toEqual(["opencode"])
+    ).toEqual(["github", "linear", "opencode-go", "opencode", "openai"])
   })
 })
 

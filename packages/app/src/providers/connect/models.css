@@ -30,9 +30,8 @@
   }
 }
 
-/* The list clips its rows, so the ring sits inside the row. */
 .connected-model-row:focus-visible {
-  outline-offset: -2px;
+  background-color: var(--v2-background-bg-layer-03);
 }
 
 [data-component="first-provider-models"] [data-component="settings-list"] {

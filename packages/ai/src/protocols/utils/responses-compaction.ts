@@ -1,18 +1,17 @@
-import { Effect, Schema } from "effect"
+import { Effect, Schema, Stream } from "effect"
 import {
   AIError,
   InvalidProviderOutputError,
   CompactionPart,
   CompactionResponse,
-  type LLMRequest,
+  HttpOptions,
+  LLMRequest,
   Message,
-  type MediaPart,
-  type TextPart,
+  type ContentPart,
   mergeJsonRecords,
 } from "../../schema/index.js"
 import type { CompactOperation } from "../../route/client.js"
 import { stripEffortUpdates } from "../../effort-updates.js"
-import { foldToolUpdates } from "../../tool-updates.js"
 import { Endpoint } from "../../route/endpoint.js"
 import { RequestExecutor } from "../../route/executor.js"
 import { HttpTransport } from "../../route/transport/index.js"
@@ -76,8 +75,6 @@ const Response = Schema.Struct({
         role: Schema.Literal("assistant"),
         content: Schema.Array(Text).check(Schema.isMinLength(1)),
       }),
-      // The system prompt sent as a developer message, echoed back; the next request leads with its own.
-      Schema.Struct({ ...MessageFields, role: Schema.Literal("developer"), content: Schema.Unknown }),
     ]),
   ),
   usage: Schema.optional(Schema.StructWithRest(OpenResponses.OpenResponsesUsage, [JsonObject])),
@@ -89,15 +86,10 @@ export const make = (
 ): CompactOperation =>
   Effect.fn("ResponsesCompaction.execute")(function* (request, executor, options) {
     const route = request.model.route
-    // The standalone compaction endpoint rejects effort updates (`configuration_update`). Every tool goes in
-    // top-level `tools`: after compacting a history whose tools were only in `additional_tools`, small models lost
-    // track of them more often.
-    const folded = foldToolUpdates(stripEffortUpdates(request))
-    // The system prompt leads `input` as a developer message, as every step's request does, so `/compact` reads the
-    // prefix those requests cached.
-    const native = yield* OpenResponses.lowerConversation(folded, adapter)
+    // The standalone compaction endpoint rejects histories containing configuration updates.
+    const native = yield* OpenResponses.lowerConversation(stripEffortUpdates(request), adapter)
     const generation = OpenResponses.lowerGeneration(request)
-    const tools = folded.tools.length === 0 ? undefined : yield* lowerTools(folded)
+    const tools = request.tools.length === 0 ? undefined : yield* lowerTools(request)
     const body = yield* ProviderShared.validateWith(Schema.decodeUnknownEffect(Body))(
       mergeJsonRecords(
         {
@@ -116,28 +108,30 @@ export const make = (
     const url = Endpoint.render(route.endpoint, { request, body: native })
     url.pathname = `${url.pathname.replace(/\/$/, "")}/compact`
     const parts = yield* HttpTransport.jsonRequestParts({
-      request: {
-        ...request,
-        http: request.http === undefined ? undefined : { ...request.http, body: undefined },
-      },
+      request: LLMRequest.update(request, {
+        http: request.http === undefined ? undefined : new HttpOptions({ ...request.http, body: undefined }),
+      }),
       body,
       endpoint: Endpoint.path(url.toString()),
       auth: route.auth,
       encodeBody: Schema.encodeSync(Schema.fromJsonString(Body)),
     })
-    const response = yield* RequestExecutor.withTimeout(
-      RequestExecutor.withTls(executor.execute, request.http?.tls),
-      request.timeout,
-    )(
+    const response = yield* executor.execute(
       ProviderShared.jsonPost({
         url: parts.url,
         body: parts.bodyText,
         headers: parts.headers,
         encoding: request.http?.encoding,
       }),
-      RequestExecutor.withFetch(request.fetch, options?.http),
+      options?.http,
     )
-    const text = yield* RequestExecutor.responseText(response)
+    const text = yield* RequestExecutor.responseStream(response).pipe(
+      Stream.decodeText(),
+      Stream.runFold(
+        () => "",
+        (text, chunk) => text + chunk,
+      ),
+    )
     const invalid = (message: string, cause?: unknown) =>
       new AIError({
         reason: new InvalidProviderOutputError({
@@ -154,16 +148,12 @@ export const make = (
     if (!result.output.some((item) => item.type === "compaction"))
       return yield* invalid("Compaction response did not contain a checkpoint")
     return new CompactionResponse({
-      replacement: result.output
-        .filter((item): item is Output => item.type !== "message" || item.role !== "developer")
-        .map((item) => toMessage(item, request.model)),
+      replacement: result.output.map((item) => toMessage(item, request.model)),
       usage: OpenResponses.mapUsage(result.usage, OpenResponses.metadataKey(request.model)),
     })
   })
 
-type Output = Exclude<(typeof Response.Type.output)[number], { readonly role: "developer" }>
-
-function toMessage(item: Output, model: LLMRequest["model"]): Message {
+function toMessage(item: (typeof Response.Type.output)[number], model: LLMRequest["model"]): Message {
   if (item.type === "compaction")
     return Message.assistant(
       CompactionPart.make({ provider: model.provider, id: item.id ?? undefined, encrypted: item.encrypted_content }),
@@ -184,7 +174,7 @@ function toMessage(item: Output, model: LLMRequest["model"]): Message {
   return Message.make({
     role: item.role,
     providerMetadata: { [key]: { itemId: item.id, type: item.type, status: item.status, phase: item.phase } },
-    content: item.content.map((part): TextPart | MediaPart => {
+    content: item.content.map((part): ContentPart => {
       if (part.type === "input_text" || part.type === "output_text") return { type: "text", text: part.text }
       if (part.type === "input_image")
         return {

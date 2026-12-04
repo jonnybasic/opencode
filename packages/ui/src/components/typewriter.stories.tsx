@@ -1,4 +1,6 @@
-import { Typewriter } from "./typewriter"
+// @ts-nocheck
+import * as mod from "./typewriter"
+import { create } from "../storybook/scaffold"
 
 const docs = `### Overview
 Animated typewriter text effect for short inline messages.
@@ -23,12 +25,12 @@ Use for short status lines; avoid long paragraphs.
 
 `
 
+const story = create({ title: "UI/Typewriter", mod, args: { text: "Typewriter text" } })
+
 export default {
   title: "UI/Typewriter",
   id: "components-typewriter",
-  component: Typewriter,
-  args: { text: "Typewriter text", as: "p" },
-  argTypes: { as: { control: "select", options: ["p", "span"] } },
+  component: story.meta.component,
   tags: ["autodocs"],
   parameters: {
     docs: {
@@ -39,7 +41,7 @@ export default {
   },
 }
 
-export const Basic = {}
+export const Basic = story.Basic
 
 export const Inline = {
   args: {
@@ -47,5 +49,3 @@ export const Inline = {
     as: "span",
   },
 }
-
-export const Empty = { args: { text: "" } }

@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { Effect, Redacted } from "effect"
 import { HttpClientRequest } from "effect/http"
 import { TestClock } from "effect/testing"
@@ -13,7 +13,6 @@ describe("experimental Realtime", () => {
 
       expect(
         yield* Realtime.connect({
-          engine: Realtime.engines[0],
           model: "gpt-live-1",
           apiKey: Redacted.make("sk-openai"),
           session: { instructions: "Be concise.", voice: "marin" },
@@ -23,7 +22,6 @@ describe("experimental Realtime", () => {
 
       expect(
         yield* Realtime.connect({
-          engine: Realtime.engines[1],
           model: "gpt-realtime-2.1",
           apiKey: Redacted.make("sk-openai"),
           session: { type: "realtime", instructions: "Brief." },
@@ -33,7 +31,6 @@ describe("experimental Realtime", () => {
 
       expect(
         yield* Realtime.connect({
-          engine: Realtime.engines[1],
           model: "gpt-realtime-2.1",
           apiKey: Redacted.make("sk-openai"),
           session: { type: "realtime", instructions: "Brief." },
@@ -48,7 +45,6 @@ describe("experimental Realtime", () => {
 
       expect(
         yield* Realtime.connect({
-          engine: Realtime.engines[2],
           model: "grok-voice-3.0",
           apiKey: Redacted.make("xai-key"),
           session: { voice: "ara" },
@@ -63,7 +59,6 @@ describe("experimental Realtime", () => {
 
       expect(
         yield* Realtime.connect({
-          engine: Realtime.engines[3],
           model: "gemini-3.8-live",
           apiKey: Redacted.make("gemini-key"),
           session: {
@@ -112,7 +107,7 @@ describe("experimental Realtime", () => {
             if (req.url === "https://api.openai.com/v1/realtime/client_secrets") {
               expect(req.headers.get("authorization")).toBe("Bearer sk-openai")
               expect(JSON.parse(input.text)).toEqual({
-                expires_after: { anchor: "created_at", seconds: 60 },
+                expires_after: { seconds: 60 },
                 session: { type: "realtime", instructions: "Brief.", model: "gpt-realtime-2.1" },
               })
               return input.respond(JSON.stringify({ value: "ek_1", expires_at: 1760000060 }))
@@ -142,22 +137,35 @@ describe("experimental Realtime", () => {
     ),
   )
 
+  test("routes bare and versioned model names to their engine", () => {
+    expect(
+      [
+        "gpt-realtime",
+        "gpt-realtime-2.1",
+        "gpt-live",
+        "grok-voice-latest",
+        "gemini-3.8-live",
+        "gemini-3.8-live-extended-thinking",
+      ].map((model) => Realtime.engine(model)?.id),
+    ).toEqual(["openai-realtime", "openai-realtime", "openai-live", "xai-realtime", "gemini-live", "gemini-live"])
+    expect(Realtime.engine("gpt-realtimex")).toBeUndefined()
+    expect(Realtime.engine("gemini-3.8-flash")).toBeUndefined()
+    expect(Realtime.engine("gemini-3.5-live")).toBeUndefined()
+  })
+
   it.effect("rejects unsupported transports before network I/O", () =>
     Effect.gen(function* () {
       const liveWs = yield* Realtime.connect({
-        engine: Realtime.engines[0],
         model: "gpt-live-1",
         apiKey: Redacted.make("k"),
         transport: { type: "websocket" },
       }).pipe(Effect.flip)
       const grokRtc = yield* Realtime.connect({
-        engine: Realtime.engines[2],
         model: "grok-voice-3.0",
         apiKey: Redacted.make("k"),
         transport: { type: "webrtc", sdp: "v=0" },
       }).pipe(Effect.flip)
       const geminiRtc = yield* Realtime.connect({
-        engine: Realtime.engines[3],
         model: "gemini-3.8-live",
         apiKey: Redacted.make("k"),
         transport: { type: "webrtc", sdp: "v=0" },

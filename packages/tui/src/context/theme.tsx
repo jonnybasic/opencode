@@ -9,6 +9,7 @@ import {
 } from "@opencode/theme/tui"
 import {
   allThemes,
+  getOpenCode2Theme,
   hasTheme,
   parseTheme,
   setCustomThemes,
@@ -179,7 +180,7 @@ const themeContext = createSimpleContext({
       if (palette) setSystemTheme(generateSystem(palette, store.mode))
     }
     if (palette) {
-      const mode = store.lock ?? renderer.themeMode ?? terminalMode(palette) ?? store.mode
+      const mode = store.lock ?? terminalMode(palette) ?? store.mode
       if (store.mode !== mode) setStore("mode", mode)
       applyPalette()
     } else setSystemTheme(undefined)
@@ -188,18 +189,6 @@ const themeContext = createSimpleContext({
     let probing = false
     let queued = false
     let disposed = false
-    // OpenTUI emits palette for each query result and again for a reply that arrives after its query ended.
-    const handlePalette = (colors: TerminalColors) => {
-      if (disposed || !usablePalette(colors)) return
-      palette = colors
-      const mode = store.lock ?? terminalMode(colors) ?? store.mode
-      if (store.mode !== mode) setStore("mode", mode)
-      applyPalette()
-      void cache?.[1]((draft) => {
-        draft.colors = colors
-      }).catch(() => {})
-    }
-    renderer.on(CliRenderEvents.PALETTE, handlePalette)
     function refreshPalette() {
       if (store.active !== "system") return
       queued = true
@@ -212,7 +201,16 @@ const themeContext = createSimpleContext({
       renderer.clearPaletteCache()
       void renderer
         .getPalette({ size: 16 })
-        .then(handlePalette)
+        .then((colors) => {
+          if (disposed || !usablePalette(colors)) return
+          palette = colors
+          const mode = store.lock ?? terminalMode(colors) ?? store.mode
+          if (store.mode !== mode) setStore("mode", mode)
+          applyPalette()
+          void cache?.[1]((draft) => {
+            draft.colors = colors
+          }).catch(() => {})
+        })
         .catch(() => {})
         .finally(() => {
           probing = false
@@ -284,30 +282,29 @@ const themeContext = createSimpleContext({
     onCleanup(() => {
       disposed = true
       renderer.off(CliRenderEvents.THEME_MODE, handleMode)
-      renderer.off(CliRenderEvents.PALETTE, handlePalette)
       renderer.removeInputHandler(handleThemeNotification)
       unsubscribeRefresh?.()
       for (const timeout of themeRefreshTimeouts) clearTimeout(timeout)
       themeRefreshTimeouts.length = 0
     })
 
-    const available = themeSources
-    // "opencode2" was the new theme's name before it became "opencode".
-    const alias = (name: string) => (name === "opencode2" && !available().opencode2 ? "opencode" : name)
-    const has = (name: string) => Boolean(name) && available()[alias(name)] !== undefined
+    const available = createMemo(
+      (): Record<string, ThemeDocumentSource> =>
+        newDesigns() ? { opencode2: getOpenCode2Theme(), ...themeSources() } : themeSources(),
+    )
+    const has = (name: string) => Boolean(name) && available()[name] !== undefined
 
     const initStarted = performance.now()
     const selected = createMemo(() => {
       const sources = available()
-      const active = alias(store.active)
-      const name = sources[active] ? active : "opencode"
+      const name = sources[store.active] ? store.active : "opencode"
       try {
-        return loadTheme(sources[name], name, store.mode, newDesigns())
+        return loadTheme(sources[name], name, store.mode)
       } catch (error) {
         if (name === "opencode") throw error
         themeErrors.emit(name, error)
         setStore("active", "opencode")
-        return loadTheme(sources.opencode, "opencode", store.mode, newDesigns())
+        return loadTheme(sources.opencode, "opencode", store.mode)
       }
     })
     const modes = () => selected().modes
@@ -325,7 +322,7 @@ const themeContext = createSimpleContext({
       currentTokens: tokens,
       currentSyntax,
       get selected() {
-        return alias(store.active)
+        return store.active
       },
       all: available,
       has,
@@ -340,9 +337,8 @@ const themeContext = createSimpleContext({
         pin(requested, persist)
         return true
       },
-      set(requested: string) {
-        if (!has(requested)) return false
-        const theme = alias(requested)
+      set(theme: string) {
+        if (!has(theme)) return false
         setStore("active", theme)
         if (theme === "system") refreshPalette()
         void configState
@@ -396,8 +392,8 @@ function usablePalette(colors: TerminalColors | undefined): colors is TerminalCo
   )
 }
 
-function loadTheme(source: ThemeDocumentSource, name: string, requested: "dark" | "light", newDesigns: boolean) {
-  const document = parseTheme(source, name, { newDesigns })
+function loadTheme(source: ThemeDocumentSource, name: string, requested: "dark" | "light") {
+  const document = parseTheme(source, name)
   const modes = themeModes(document)
   const mode = modes.includes(requested) ? requested : (modes[0] ?? requested)
   return { modes, mode, theme: resolveThemeDocument(document, mode) }

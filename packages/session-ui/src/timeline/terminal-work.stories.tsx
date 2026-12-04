@@ -1,6 +1,6 @@
 import type { SessionMessageAssistant, SessionMessageShell } from "@opencode/client/promise"
 import { Match } from "effect"
-import { createEffect, createMemo, createSignal, Show } from "solid-js"
+import { createMemo, createSignal } from "solid-js"
 import { createStore } from "solid-js/store"
 import { DataProvider } from "../context/data"
 import { SessionShellMessage } from "../tools/tool-renderer"
@@ -8,8 +8,6 @@ import { CurrentSessionProviders, CurrentSessionTimelineStory } from "../storybo
 import {
   STORY_TIME,
   executeCodeDocument,
-  executeLongDetailsDocument,
-  executeManyCallsDocument,
   expandedShellDocument,
   recoveryDocument,
   standaloneShellCompletedDocument,
@@ -186,45 +184,10 @@ export const ExecuteCode = {
   render: () => (
     <CurrentSessionTimelineStory
       title="Execute code"
-      description="Each Code Mode execution lists the tools its script called."
+      description="A Code Mode execution shares the shell treatment: the code and its result split into a two-tone card."
       document={executeCodeDocument}
       width="786px"
       shellToolDefaultOpen
-    />
-  ),
-}
-
-export const ExecuteManyCalls = {
-  render: () => (
-    <CurrentSessionTimelineStory
-      title="Execute many calls"
-      description="A script that made 75 calls lists its latest 10; the row above them reveals earlier calls 50 at a time."
-      document={executeManyCallsDocument}
-      width="786px"
-      shellToolDefaultOpen
-    />
-  ),
-}
-
-export const ExecuteLongDetails = {
-  render: () => (
-    <CurrentSessionTimelineStory
-      title="Execute long details"
-      description="A script and output taller than the details dialog scroll inside it and keep the dialog's bottom padding."
-      document={executeLongDetailsDocument}
-      width="786px"
-      shellToolDefaultOpen
-    />
-  ),
-}
-
-export const ExecuteGrouped = {
-  render: () => (
-    <CurrentSessionTimelineStory
-      title="Execute grouped"
-      description="Executions inside a tool group open by default to the tools their scripts called."
-      document={executeCodeDocument}
-      width="786px"
     />
   ),
 }
@@ -233,14 +196,14 @@ export const ExecuteFailed = {
   render: () => (
     <CurrentSessionTimelineStory
       title="Execute failed"
-      description="Failed Code Mode executions mark the failed call, which expands to show its input and the full error message."
+      description="Failed Code Mode executions open to show the full code and the full error message."
       document={storyDocument([
         storyTool(
           "tool_execute_search",
           "execute",
           "completed",
           { code: 'const found = search({ namespace: "browser", offset: 20, limit: 30 });\nreturn found;\n' },
-          { output: "[]", metadata: { toolCalls: [] } },
+          { output: "[]" },
         ),
         storyTool(
           "tool_execute_failed_url",
@@ -251,17 +214,8 @@ export const ExecuteFailed = {
           },
           {
             output:
-              "Invalid browser URL. Use an HTTP/HTTPS URL or about:blank without embedded credentials. Paths and file:// URLs are not browser URLs; use browser.tabs.open({ path }) to show a local file to the user. The connected server must be able to reach the address; localhost refers to that server.",
-            metadata: {
-              error: true,
-              toolCalls: [
-                {
-                  tool: "browser.tabs.open",
-                  status: "error",
-                  input: { url: "file:///C:/tmp/opencode/throne-of-glass-luke.html", focus: true },
-                },
-              ],
-            },
+              "Invalid browser URL. Use an HTTP/HTTPS URL or about:blank without embedded credentials. Paths and file:// URLs are not browser URLs; use browser.preview to show a local file to the user. The connected server must be able to reach the address; localhost refers to that server.",
+            metadata: { error: true },
           },
         ),
         {
@@ -288,23 +242,8 @@ export const ExecuteFailed = {
           },
           {
             output:
-              "[browser.operation_failed] browser.screenshot failed. A full-page screenshot needs this tab on screen in the Review pane, and it is not shown now. Omit fullPage to capture the viewport, which works while the tab is hidden, and scroll to capture the rest.",
-            metadata: {
-              error: true,
-              toolCalls: [
-                {
-                  tool: "browser.tabs.open",
-                  status: "completed",
-                  input: { url: "http://localhost:4399", focus: true },
-                },
-                {
-                  tool: "browser.wait",
-                  status: "completed",
-                  input: { tabID: "tab_4f1c", condition: "load", timeoutMs: 5000 },
-                },
-                { tool: "browser.screenshot", status: "error", input: { tabID: "tab_4f1c", fullPage: true } },
-              ],
-            },
+              "[browser.operation_failed] browser.screenshot failed. Screenshot needs a visible tab. Call browser.tabs.focus and keep its desktop window visible.",
+            metadata: { error: true },
           },
         ),
         storyTool(
@@ -312,7 +251,7 @@ export const ExecuteFailed = {
           "execute",
           "completed",
           { code: "const list = await tools.browser.tabs.list();\nreturn list;\n" },
-          { output: "[]", metadata: { toolCalls: [{ tool: "browser.tabs.list", status: "completed" }] } },
+          { output: "[]" },
         ),
       ])}
       width="786px"
@@ -338,19 +277,15 @@ function InteractiveCommandStory(props: {
   existingGroup?: boolean
   tool?: "shell" | "execute" | "subagent"
 }) {
-  const initialPhase = (): "streaming" | "input" | "running" | "completed" =>
-    props.streaming ? "streaming" : "completed"
+  const initialPhase: "streaming" | "input" | "running" | "completed" = props.streaming ? "streaming" : "completed"
 
   const [state, setState] = createStore({
-    phase: initialPhase(),
+    phase: initialPhase,
     started: !props.existingGroup,
     lines: 3,
     sibling: false,
     busy: false,
   })
-
-  createEffect(() => setState("phase", initialPhase()))
-  createEffect(() => setState("started", !props.existingGroup))
 
   const document = createMemo(() => {
     const phase = state.phase
@@ -443,11 +378,7 @@ export const TerminalCommands = {
     streaming: boolean
     existingGroup: boolean
     tool: "shell" | "execute" | "subagent"
-  }) => (
-    <Show when={args.scenario !== "collapsed"} fallback={<CollapsedShell.render />}>
-      <InteractiveCommandStory {...args} />
-    </Show>
-  ),
+  }) => (args.scenario === "collapsed" ? CollapsedShell.render() : <InteractiveCommandStory {...args} />),
 }
 
 export const FixedAndPassed = {

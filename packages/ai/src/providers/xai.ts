@@ -1,8 +1,8 @@
 import { AuthOptions, type ProviderAuthOption } from "../route/auth-options.js"
-import { Route } from "../route/client.js"
+import { Route, type RouteDefaultsInput } from "../route/client.js"
 import { Endpoint } from "../route/endpoint.js"
 import { MediaRoute } from "../route/media.js"
-import { ProviderID, type ModelID, type ProviderOptions, type RequestOptions } from "../schema/index.js"
+import { ProviderID, type ModelID } from "../schema/index.js"
 import { OpenAIChat } from "../protocols/openai-chat.js"
 import { OpenResponsesChannel } from "../protocols/open-responses-channel.js"
 import { XAIResponses } from "../protocols/xai-responses.js"
@@ -10,15 +10,13 @@ import { XAIImages } from "../protocols/xai-images.js"
 import { XAIVideo } from "../protocols/xai-video.js"
 import type { OpenAIOptionsInput } from "./openai-options.js"
 import type { ProviderPackage } from "../provider-package.js"
-import { toConfig } from "./settings.js"
 
 export const id = ProviderID.make("xai")
 const baseURL = "https://api.x.ai/v1"
 
-export type XAIProviderOptionsInput = OpenAIOptionsInput &
-  XAIResponses.OptionsInput & { readonly contextManagement?: never }
+export type XAIProviderOptionsInput = OpenAIOptionsInput & { readonly contextManagement?: never }
 
-export type Config = Omit<RequestOptions, "providerOptions"> &
+export type LanguageModelOptions = Omit<RouteDefaultsInput, "providerOptions"> &
   ProviderAuthOption<"optional"> & {
     readonly baseURL?: string
     readonly providerOptions?: XAIProviderOptionsInput
@@ -26,7 +24,7 @@ export type Config = Omit<RequestOptions, "providerOptions"> &
 
 export type Settings = ProviderPackage.Settings &
   XAIProviderOptionsInput & {
-    readonly apiKey?: string | false
+    readonly apiKey?: string
     readonly baseURL?: string
   }
 
@@ -51,7 +49,7 @@ const responsesRoute = Route.make({
     // rejects `instructions` next to `previous_response_id` and keeps the instructions of the response it continues.
     continuation: ({ instructions: _instructions, ...request }) => (request.store === false ? undefined : request),
   }),
-  options: { providerOptions: { store: false, include: ["reasoning.encrypted_content"] } },
+  defaults: { providerOptions: { store: false, include: ["reasoning.encrypted_content"] } },
 })
 
 const chatRoute = Route.make({
@@ -69,7 +67,7 @@ export const routes = [responsesRoute, chatRoute]
 
 const auth = (options: ProviderAuthOption<"optional">) => AuthOptions.bearer(options, "XAI_API_KEY")
 
-const configuredResponsesRoute = (input: Config) => {
+const configuredResponsesRoute = (input: LanguageModelOptions) => {
   const { apiKey: _, auth: _auth, baseURL: endpoint, ...rest } = input
   return responsesRoute.with({
     ...rest,
@@ -78,7 +76,7 @@ const configuredResponsesRoute = (input: Config) => {
   })
 }
 
-const configuredChatRoute = (input: Config) => {
+const configuredChatRoute = (input: LanguageModelOptions) => {
   const { apiKey: _, auth: _auth, baseURL: endpoint, ...rest } = input
   return chatRoute.with({
     ...rest,
@@ -87,7 +85,7 @@ const configuredChatRoute = (input: Config) => {
   })
 }
 
-export const configure = (input: Config = {}) => {
+export const configure = (input: LanguageModelOptions = {}) => {
   const responsesRoute = configuredResponsesRoute(input)
   const chatRoute = configuredChatRoute(input)
   const responses = (modelID: string | ModelID) => responsesRoute.model<XAIProviderOptionsInput>({ id: modelID })
@@ -98,27 +96,25 @@ export const configure = (input: Config = {}) => {
     model: responses,
     responses,
     chat,
-    image: (modelID: string | ModelID, providerOptions?: ProviderOptions) =>
-      XAIImages.model({ ...media, id: modelID, providerOptions }),
-    video: (modelID: string | ModelID, providerOptions?: ProviderOptions) =>
-      XAIVideo.model({ ...media, id: modelID, providerOptions }),
+    image: (modelID: string | ModelID) => XAIImages.model({ ...media, id: modelID }),
+    video: (modelID: string | ModelID) => XAIVideo.model({ ...media, id: modelID }),
     configure,
   }
 }
 
 export const provider = configure()
-export const model: ProviderPackage.Model<Settings, XAIProviderOptionsInput, typeof responsesRoute.compact> = (
-  modelID,
-  settings,
-) => configure(toConfig(settings)).model(modelID)
-export const imageModel = (modelID: string, settings?: Settings) => {
-  const input = toConfig(settings)
-  return configure(input).image(modelID, input.providerOptions)
-}
-export const videoModel = (modelID: string, settings?: Settings) => {
-  const input = toConfig(settings)
-  return configure(input).video(modelID, input.providerOptions)
-}
+export const model: ProviderPackage.Definition<
+  Settings,
+  XAIProviderOptionsInput,
+  typeof responsesRoute.compact
+>["model"] = (modelID, { apiKey, baseURL, body, headers, ...providerOptions }) =>
+  configure({
+    apiKey,
+    baseURL,
+    headers,
+    http: body === undefined ? undefined : { body },
+    providerOptions,
+  }).model(modelID)
 export const responses = provider.responses
 export const chat = provider.chat
 export const image = provider.image

@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect, Stream } from "effect"
-import { ai, Message } from "../../src/effect.js"
+import { LLM, LLMRequest, Message } from "../../src/index.js"
 import { LLMClient, WebSocketTransport } from "../../src/route.js"
 import { OpenAI } from "../../src/providers.js"
 import { testEffect } from "../lib/effect.js"
@@ -33,7 +33,7 @@ testEffect(fixedResponse("unexpected HTTP fallback")).effect(
             close: Effect.void,
           }),
       })
-      const request = ai.request({
+      const request = LLM.request({
         model: OpenAI.configure({ apiKey: "test" }).responses("gpt-5.3-codex"),
         prompt: "hello",
         providerOptions: { contextManagement: [{ type: "compaction", compactThreshold: 100000 }] },
@@ -42,7 +42,7 @@ testEffect(fixedResponse("unexpected HTTP fallback")).effect(
       expect(first.message.content).toHaveLength(1)
       expect(first.message.content[0]?.type).toBe("compaction")
       yield* LLMClient.generate(
-        { ...request, messages: [...request.messages, first.message, Message.user("continue")] },
+        LLMRequest.update(request, { messages: [...request.messages, first.message, Message.user("continue")] }),
         { webSocket },
       )
       expect(sent).toHaveLength(2)

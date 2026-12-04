@@ -2,15 +2,16 @@ import { Schema } from "effect"
 import { LLM } from "@opencode/schema/llm"
 import { ContentBlockID, ToolCallID } from "./ids.js"
 import {
-  AssistantMessage,
   Message,
   CompactionPart,
   ToolCallPart,
   ToolOutput,
   ToolResultPart,
   ToolResultValue,
+  type ContentPart,
 } from "./messages.js"
 import { ProviderMetadata } from "./options.js"
+import { ProviderFailureClassification } from "./errors.js"
 import { Media } from "../media.js"
 
 export const FinishReason = LLM.FinishReason
@@ -71,12 +72,6 @@ export class Usage extends Schema.Class<Usage>("AI.Usage")({
   cacheWriteInputTokens: Schema.optional(Schema.Number),
   reasoningTokens: Schema.optional(Schema.Number),
   totalTokens: Schema.optional(Schema.Number),
-  /**
-   * USD the endpoint says it charged for this request, as OpenRouter, LiteLLM and OpenCode Zen report it in
-   * `usage.cost`. `0` is authoritative: the request was free or a subscription covered it. Absent, callers price the
-   * tokens themselves.
-   */
-  cost: Schema.optional(Schema.Number),
   providerMetadata: Schema.optional(ProviderMetadata),
 }) {
   /**
@@ -116,17 +111,6 @@ export const MediaUsage = Schema.Union([
   .pipe(Schema.toTaggedUnion("type"))
   .annotate({ identifier: "AI.MediaUsage" })
 export type MediaUsage = Schema.Schema.Type<typeof MediaUsage>
-
-/** Token usage from a provider's counts. A usage object without any count is no usage, so it returns undefined. */
-export const tokenUsage = (counts: {
-  readonly input?: number
-  readonly output?: number
-  readonly total?: number
-  readonly details?: Record<string, unknown>
-}): MediaUsage | undefined =>
-  counts.input === undefined && counts.output === undefined && counts.total === undefined
-    ? undefined
-    : { type: "tokens", ...counts }
 
 /** A replacement context window, not an assistant message to append to prior history. */
 export class CompactionResponse extends Schema.Class<CompactionResponse>("LLM.CompactionResponse")({
@@ -266,6 +250,17 @@ export const ToolResult = Schema.Struct({
 }).annotate({ identifier: "LLM.Event.ToolResult" })
 export type ToolResult = Schema.Schema.Type<typeof ToolResult>
 
+export const ToolError = Schema.Struct({
+  type: Schema.tag("tool-error"),
+  id: ToolCallID,
+  name: Schema.String,
+  namespace: Schema.optional(Schema.String),
+  message: Schema.String,
+  error: Schema.optional(Schema.Defect()),
+  providerMetadata: Schema.optional(ProviderMetadata),
+}).annotate({ identifier: "LLM.Event.ToolError" })
+export type ToolError = Schema.Schema.Type<typeof ToolError>
+
 export const FinishReasonDetails = Schema.Struct({
   normalized: FinishReason,
   raw: Schema.optional(Schema.String),
@@ -289,8 +284,6 @@ export const Finish = Schema.Struct({
   type: Schema.tag("finish"),
   reason: FinishReasonDetails,
   usage: Schema.optional(Usage),
-  /** The final assistant message, set by `ai.stream` and `ai.loop`. */
-  message: Schema.optional(AssistantMessage),
   providerMetadata: Schema.optional(ProviderMetadata),
 }).annotate({ identifier: "LLM.Event.Finish" })
 export type Finish = Schema.Schema.Type<typeof Finish>
@@ -303,12 +296,13 @@ export const MediaEvent = Schema.Struct({
 }).annotate({ identifier: "LLM.Event.Media" })
 export type MediaEvent = Schema.Schema.Type<typeof MediaEvent>
 
-/** One provider frame as received, emitted before the events parsed from it when the request sets `includeRaw`. */
-export const RawEvent = Schema.Struct({
-  type: Schema.tag("raw"),
-  data: Schema.Unknown,
-}).annotate({ identifier: "LLM.Event.Raw" })
-export type RawEvent = Schema.Schema.Type<typeof RawEvent>
+export const ProviderErrorEvent = Schema.Struct({
+  type: Schema.tag("provider-error"),
+  message: Schema.String,
+  classification: Schema.optional(ProviderFailureClassification),
+  providerMetadata: Schema.optional(ProviderMetadata),
+}).annotate({ identifier: "LLM.Event.ProviderError" })
+export type ProviderErrorEvent = Schema.Schema.Type<typeof ProviderErrorEvent>
 
 const llmEventTagged = Schema.Union([
   CompactionPart,
@@ -325,10 +319,11 @@ const llmEventTagged = Schema.Union([
   ToolInputError,
   ToolCall,
   ToolResult,
+  ToolError,
   MediaEvent,
   StepFinish,
   Finish,
-  RawEvent,
+  ProviderErrorEvent,
 ]).pipe(Schema.toTaggedUnion("type"))
 
 type WithID<Event extends { readonly id: unknown }, ID> = Omit<Event, "type" | "id"> & { readonly id: ID | string }
@@ -370,6 +365,7 @@ export const LLMEvent = Object.assign(llmEventTagged, {
       id: toolCallID(input.id),
       output: input.output === undefined ? undefined : ToolOutput.make(input.output.structured, input.output.content),
     }),
+  toolError: (input: WithID<ToolError, ToolCallID>) => ToolError.make({ ...input, id: toolCallID(input.id) }),
   media: MediaEvent.make,
   stepFinish: (input: WithUsage<StepFinish>) =>
     StepFinish.make({
@@ -381,7 +377,7 @@ export const LLMEvent = Object.assign(llmEventTagged, {
       ...input,
       usage: input.usage === undefined ? undefined : Usage.from(input.usage),
     }),
-  raw: RawEvent.make,
+  providerError: ProviderErrorEvent.make,
   is: {
     compaction: llmEventTagged.guards.compaction,
     stepStart: llmEventTagged.guards["step-start"],
@@ -397,10 +393,11 @@ export const LLMEvent = Object.assign(llmEventTagged, {
     toolInputError: llmEventTagged.guards["tool-input-error"],
     toolCall: llmEventTagged.guards["tool-call"],
     toolResult: llmEventTagged.guards["tool-result"],
+    toolError: llmEventTagged.guards["tool-error"],
     media: llmEventTagged.guards.media,
     stepFinish: llmEventTagged.guards["step-finish"],
     finish: llmEventTagged.guards.finish,
-    raw: llmEventTagged.guards.raw,
+    providerError: llmEventTagged.guards["provider-error"],
   },
 })
 export type LLMEvent = Schema.Schema.Type<typeof llmEventTagged>
@@ -452,8 +449,8 @@ interface ToolInputAssembly {
 }
 
 interface ResponseState {
-  readonly events: LLMEvent[]
-  readonly message: AssistantMessage
+  readonly events: ReadonlyArray<LLMEvent>
+  readonly message: Message
   readonly usage?: Usage
   readonly finishReason?: FinishReasonDetails
   readonly textParts: Readonly<Record<string, ContentAssembly>>
@@ -470,98 +467,114 @@ const emptyResponseState = (): ResponseState => ({
 })
 
 const appendEvent = (state: ResponseState, event: LLMEvent): ResponseState => {
-  state.events.push(event)
+  const events = [...state.events, event]
   if (LLMEvent.is.finish(event)) {
     return {
       ...state,
+      events,
       usage: event.usage ?? state.usage,
       finishReason: event.reason,
     }
   }
+  if (LLMEvent.is.providerError(event)) {
+    return {
+      ...state,
+      events,
+      finishReason: state.finishReason ?? { normalized: "error" },
+    }
+  }
   return {
     ...state,
+    events,
     usage: "usage" in event && event.usage !== undefined ? event.usage : state.usage,
   }
 }
 
-type ContentKind = "text" | "reasoning"
-type AssistantPart = AssistantMessage["content"][number]
+const textContent = (text: string, providerMetadata: ProviderMetadata | undefined): ContentPart =>
+  providerMetadata === undefined ? { type: "text", text } : { type: "text", text, providerMetadata }
 
-const contentPart = (type: ContentKind, text: string, providerMetadata: ProviderMetadata | undefined): AssistantPart =>
-  providerMetadata === undefined ? { type, text } : { type, text, providerMetadata }
+const reasoningContent = (text: string, providerMetadata: ProviderMetadata | undefined): ContentPart =>
+  providerMetadata === undefined ? { type: "reasoning", text } : { type: "reasoning", text, providerMetadata }
 
-const contentWith = (state: ResponseState, content: ReadonlyArray<AssistantPart>): ResponseState => ({
+const contentWith = (state: ResponseState, content: ReadonlyArray<ContentPart>): ResponseState => ({
   ...state,
   message: Message.assistant(content),
 })
 
-const appendContent = (state: ResponseState, part: AssistantPart) =>
-  contentWith(state, [...state.message.content, part])
+const appendContent = (state: ResponseState, part: ContentPart) => contentWith(state, [...state.message.content, part])
 
-const replaceContent = (state: ResponseState, index: number, part: AssistantPart) =>
+const replaceContent = (state: ResponseState, index: number, part: ContentPart) =>
   contentWith(
     state,
     state.message.content.map((item, itemIndex) => (itemIndex === index ? part : item)),
   )
 
-const contentParts = (state: ResponseState, type: ContentKind) =>
-  type === "text" ? state.textParts : state.reasoningParts
-
-const withContentParts = (
-  state: ResponseState,
-  type: ContentKind,
-  parts: Readonly<Record<string, ContentAssembly>>,
-): ResponseState => (type === "text" ? { ...state, textParts: parts } : { ...state, reasoningParts: parts })
-
-const ensureContent = (
-  state: ResponseState,
-  type: ContentKind,
-  id: string,
-  providerMetadata?: ProviderMetadata,
-): ResponseState => {
-  const parts = contentParts(state, type)
-  if (parts[id]) return state
-  return withContentParts(appendContent(state, contentPart(type, "", providerMetadata)), type, {
-    ...parts,
-    [id]: { contentIndex: state.message.content.length, text: "", providerMetadata },
-  })
+const ensureText = (state: ResponseState, id: string, providerMetadata?: ProviderMetadata): ResponseState => {
+  if (state.textParts[id]) return state
+  return {
+    ...appendContent(state, textContent("", providerMetadata)),
+    textParts: {
+      ...state.textParts,
+      [id]: { contentIndex: state.message.content.length, text: "", providerMetadata },
+    },
+  }
 }
 
-const reduceContentDelta = (
-  state: ResponseState,
-  type: ContentKind,
-  event: TextDelta | ReasoningDelta,
-): ResponseState => {
-  const started = ensureContent(state, type, event.id, event.providerMetadata)
-  const parts = contentParts(started, type)
-  const current = parts[event.id]
+const reduceTextDelta = (state: ResponseState, event: TextDelta): ResponseState => {
+  const started = ensureText(state, event.id, event.providerMetadata)
+  const current = started.textParts[event.id]
   if (!current) return started
   const text = current.text + event.text
   const providerMetadata = event.providerMetadata ?? current.providerMetadata
-  return withContentParts(
-    replaceContent(started, current.contentIndex, contentPart(type, text, providerMetadata)),
-    type,
-    {
-      ...parts,
-      [event.id]: { ...current, text, providerMetadata },
-    },
-  )
+  return {
+    ...replaceContent(started, current.contentIndex, textContent(text, providerMetadata)),
+    textParts: { ...started.textParts, [event.id]: { ...current, text, providerMetadata } },
+  }
 }
 
-const reduceContentEnd = (state: ResponseState, type: ContentKind, event: TextEnd | ReasoningEnd): ResponseState => {
-  const parts = contentParts(state, type)
-  const current = parts[event.id]
+const reduceTextEnd = (state: ResponseState, event: TextEnd): ResponseState => {
+  const current = state.textParts[event.id]
   if (!current) return state
   const text = event.text ?? current.text
   const providerMetadata = event.providerMetadata ?? current.providerMetadata
-  return withContentParts(
-    replaceContent(state, current.contentIndex, contentPart(type, text, providerMetadata)),
-    type,
-    {
-      ...parts,
-      [event.id]: { ...current, text, providerMetadata },
+  return {
+    ...replaceContent(state, current.contentIndex, textContent(text, providerMetadata)),
+    textParts: { ...state.textParts, [event.id]: { ...current, text, providerMetadata } },
+  }
+}
+
+const ensureReasoning = (state: ResponseState, id: string, providerMetadata?: ProviderMetadata): ResponseState => {
+  if (state.reasoningParts[id]) return state
+  return {
+    ...appendContent(state, reasoningContent("", providerMetadata)),
+    reasoningParts: {
+      ...state.reasoningParts,
+      [id]: { contentIndex: state.message.content.length, text: "", providerMetadata },
     },
-  )
+  }
+}
+
+const reduceReasoningDelta = (state: ResponseState, event: ReasoningDelta): ResponseState => {
+  const started = ensureReasoning(state, event.id, event.providerMetadata)
+  const current = started.reasoningParts[event.id]
+  if (!current) return started
+  const text = current.text + event.text
+  const providerMetadata = event.providerMetadata ?? current.providerMetadata
+  return {
+    ...replaceContent(started, current.contentIndex, reasoningContent(text, providerMetadata)),
+    reasoningParts: { ...started.reasoningParts, [event.id]: { ...current, text, providerMetadata } },
+  }
+}
+
+const reduceReasoningEnd = (state: ResponseState, event: ReasoningEnd): ResponseState => {
+  const current = state.reasoningParts[event.id]
+  if (!current) return state
+  const text = event.text ?? current.text
+  const providerMetadata = event.providerMetadata ?? current.providerMetadata
+  return {
+    ...replaceContent(state, current.contentIndex, reasoningContent(text, providerMetadata)),
+    reasoningParts: { ...state.reasoningParts, [event.id]: { ...current, text, providerMetadata } },
+  }
 }
 
 const reduceToolInputStart = (state: ResponseState, event: ToolInputStart): ResponseState => ({
@@ -601,7 +614,7 @@ const reduceToolInputEnd = (state: ResponseState, event: ToolInputEnd): Response
   }
 }
 
-const toolCallContent = (event: ToolCall): AssistantPart =>
+const toolCallContent = (event: ToolCall): ContentPart =>
   ToolCallPart.make({
     id: event.id,
     name: event.name,
@@ -611,7 +624,7 @@ const toolCallContent = (event: ToolCall): AssistantPart =>
     ...(event.providerMetadata === undefined ? {} : { providerMetadata: event.providerMetadata }),
   })
 
-const toolResultContent = (event: ToolResult): AssistantPart =>
+const toolResultContent = (event: ToolResult): ContentPart =>
   ToolResultPart.make({
     id: event.id,
     name: event.name,
@@ -627,23 +640,22 @@ const reduceToolCall = (state: ResponseState, event: ToolCall): ResponseState =>
 }
 
 const reduceResponseState = (state: ResponseState, event: LLMEvent): ResponseState => {
-  if (event.type === "raw") return state
   const next = appendEvent(state, event)
   switch (event.type) {
     case "compaction":
       return appendContent(next, event)
     case "text-start":
-      return ensureContent(next, "text", event.id, event.providerMetadata)
+      return ensureText(next, event.id, event.providerMetadata)
     case "text-delta":
-      return reduceContentDelta(next, "text", event)
+      return reduceTextDelta(next, event)
     case "text-end":
-      return reduceContentEnd(next, "text", event)
+      return reduceTextEnd(next, event)
     case "reasoning-start":
-      return ensureContent(next, "reasoning", event.id, event.providerMetadata)
+      return ensureReasoning(next, event.id, event.providerMetadata)
     case "reasoning-delta":
-      return reduceContentDelta(next, "reasoning", event)
+      return reduceReasoningDelta(next, event)
     case "reasoning-end":
-      return reduceContentEnd(next, "reasoning", event)
+      return reduceReasoningEnd(next, event)
     case "tool-input-start":
       return reduceToolInputStart(next, event)
     case "tool-input-delta":
@@ -671,7 +683,7 @@ const reduceResponseState = (state: ResponseState, event: LLMEvent): ResponseSta
 }
 
 export class LLMResponse extends Schema.Class<LLMResponse>("LLM.Response")({
-  message: AssistantMessage,
+  message: Message,
   events: Schema.Array(LLMEvent),
   usage: Schema.optional(Usage),
   finishReason: FinishReasonDetails,
@@ -692,20 +704,17 @@ export class LLMResponse extends Schema.Class<LLMResponse>("LLM.Response")({
   }
 }
 
-/**
- * Internal fold that assembles one provider attempt. Not exported from the package.
- * A state has a single owner: `reduce` appends to the events buffer in place, so earlier states must not be reused.
- */
-export namespace ResponseFold {
+export namespace LLMResponse {
   export type State = ResponseState
+  export type Output = LLMResponse | { readonly events: ReadonlyArray<LLMEvent>; readonly usage?: Usage }
 
-  /** Initial state with a fresh events buffer. */
+  /** Initial reducer state for assembling one provider attempt. */
   export const empty = emptyResponseState
 
-  /** Fold one provider-neutral event into the state. */
+  /** Purely fold one provider-neutral event into the attempt assembly state. */
   export const reduce = reduceResponseState
 
-  /** Return a completed response only after the terminal finish. The response gets its own copy of the events. */
+  /** Return a completed response only after a terminal finish or provider error. */
   export const complete = (state: State): LLMResponse | undefined =>
     state.finishReason === undefined
       ? undefined
@@ -716,19 +725,8 @@ export namespace ResponseFold {
           finishReason: state.finishReason,
         })
 
-  /** Output that arrived before a failure, or `undefined` if only `step-start` did; an unfinished response reports `error`. */
-  export const partial = (state: State) =>
-    state.events.every(LLMEvent.is.stepStart)
-      ? undefined
-      : complete({ ...state, finishReason: state.finishReason ?? { normalized: "error" } })
-}
-
-export namespace LLMResponse {
-  export type Output = LLMResponse | { readonly events: ReadonlyArray<LLMEvent>; readonly usage?: Usage }
-
-  /** Assemble a response from a collected event list, or `undefined` if it has no terminal finish. */
-  export const fromEvents = (events: ReadonlyArray<LLMEvent>) =>
-    ResponseFold.complete(events.reduce(ResponseFold.reduce, ResponseFold.empty()))
+  /** Convenience reducer for callers that already have a collected event list. */
+  export const fromEvents = (events: ReadonlyArray<LLMEvent>) => complete(events.reduce(reduce, empty()))
 
   /** Concatenate assistant text from a response or collected event list. */
   export const text = (response: Output) => responseText(response.events)

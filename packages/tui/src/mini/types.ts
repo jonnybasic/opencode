@@ -103,7 +103,6 @@ export type RunAgent = {
   id: string
   name: string
   description?: string
-  color?: string
   mode: "subagent" | "primary" | "all"
   hidden: boolean
 }
@@ -198,8 +197,6 @@ export type ScrollbackOptions = {
   suppressBackgrounds?: boolean
   shellOutput?: boolean
   mono?: boolean
-  // The session.markdown setting; defaults to rendered.
-  markdown?: "source" | "rendered"
 }
 
 type ToolCodeSnapshot = {
@@ -318,6 +315,7 @@ export type FooterSubagentTab = {
   label: string
   description: string
   status: "running" | "completed" | "cancelled" | "error"
+  background?: boolean
   title?: string
 }
 

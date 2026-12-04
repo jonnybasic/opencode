@@ -10,8 +10,6 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Shell } from "@opencode/core/shell"
 import { Workspace } from "@opencode/core/workspace"
 import { Global } from "@opencode/util/global"
-import { PersistentPty } from "@opencode/core/persistent-pty"
-import { disabledPersistentPtyLayer } from "./fixture/persistent-pty"
 import { hostEnvironmentLayer } from "./fixture/environment"
 import { tempGlobalLayer } from "./fixture/global"
 import { location, tempLocationLayer } from "./fixture/location"
@@ -97,7 +95,6 @@ it.live("eviction makes progress past an already-removed shell", () =>
           Global.node.replace(tempGlobalLayer),
           Config.node.replace(Config.testLayer()),
           Environment.node.replace(environment),
-          PersistentPty.node.replace(disabledPersistentPtyLayer),
         ]),
       ),
     )
@@ -136,19 +133,7 @@ it.live("does not inherit host process.env when creating a shell in a workspace-
           ),
           Global.node.replace(tempGlobalLayer),
           Config.node.replace(Config.testLayer()),
-          Environment.node.replace(
-            Layer.effect(
-              Environment.Service,
-              Effect.gen(function* () {
-                const host = yield* Environment.Service
-                return Environment.Service.of({
-                  ...host,
-                  id: Environment.ID.make("wrk_workspace"),
-                  hostsServer: false,
-                })
-              }),
-            ).pipe(Layer.provide(hostEnvironmentLayer)),
-          ),
+          Environment.node.replace(hostEnvironmentLayer),
         ]),
       ),
     )

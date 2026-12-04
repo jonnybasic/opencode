@@ -1,27 +1,23 @@
-import { expect, jest, test } from "bun:test"
+import { expect, test } from "bun:test"
 import { createRoot, createSignal } from "solid-js"
 import { createStore } from "solid-js/store"
-import { SESSION_RESOLUTION_TIMEOUT_MS, type SessionResolutionState } from "@/session/resolution-machine"
 import { createSessionResolution } from "@/session/session-resolution"
 
 type Session = { id: string; directory: string }
 
 const sessionOf = (id: string): Session => ({ id, directory: `/dir/${id}` })
 
-function resolved<Scope, P>(state: SessionResolutionState<Session, Scope, P>) {
-  return state.status === "ready" ? state.session : undefined
-}
-
 // Fake session store: get reads a reactive cache, sync returns a
-// deferred promise the test settles or fails explicitly.
+// deferred promise the test settles or fails explicitly. The session memo is
+// live (read below), so it recomputes eagerly on cache/status writes — throws
+// surface at the write site, which is also where the enclosing ErrorBoundary
+// would see them in the app. Assertions wrap write + read to cover both.
 function createFixture(initial: Record<string, Session> = {}) {
   const [cache, setCache] = createSignal(initial)
-  const deferred = new Map<string, PromiseWithResolvers<void>>()
+  const deferred = new Map<string, PromiseWithResolvers<unknown>>()
   const resolves: string[] = []
-  const messageSyncs: string[] = []
-  const pendingSyncs: string[] = []
-  const messages = { syncs: messageSyncs, ...Promise.withResolvers<void>() }
-  const pending = { syncs: pendingSyncs }
+  const messages = { syncs: [] as string[], ...Promise.withResolvers<unknown>() }
+  const pending = { syncs: [] as string[] }
 
   return {
     resolves,
@@ -31,7 +27,7 @@ function createFixture(initial: Record<string, Session> = {}) {
       get: (id: string) => cache()[id],
       sync: (id: string) => {
         resolves.push(id)
-        const entry = deferred.get(id) ?? Promise.withResolvers<void>()
+        const entry = deferred.get(id) ?? Promise.withResolvers<unknown>()
         deferred.set(id, entry)
 
         return entry.promise
@@ -53,10 +49,10 @@ function createFixture(initial: Record<string, Session> = {}) {
     },
     settle(id: string, directory = `/dir/${id}`) {
       setCache({ ...cache(), [id]: { id, directory } })
-      deferred.get(id)?.resolve()
+      deferred.get(id)?.resolve(undefined)
       deferred.delete(id)
     },
-    fail(id: string, error: Error) {
+    fail(id: string, error: unknown) {
       deferred.get(id)?.reject(error)
       // The real store does not cache failures: the inflight request entry is
       // dropped on rejection so the next resolve retries.
@@ -88,7 +84,7 @@ test("refreshes the current session on reconnect while keeping cached content vi
       { connected: () => connection.connected },
     )
 
-    expect(resolved(current())).toEqual(sessionOf("ses_a"))
+    expect(current()).toEqual(sessionOf("ses_a"))
     expect(fixture.resolves).toEqual([])
     await flush()
     setConnection("connected", true)
@@ -97,16 +93,16 @@ test("refreshes the current session on reconnect while keeping cached content vi
     await flush()
 
     setConnection("connected", false)
-    expect(resolved(current())).toEqual(sessionOf("ses_a"))
+    expect(current()).toEqual(sessionOf("ses_a"))
     expect(fixture.resolves).toEqual(["ses_a"])
     setConnection("connected", true)
     expect(fixture.resolves).toEqual(["ses_a", "ses_a"])
-    expect(resolved(current())).toEqual(sessionOf("ses_a"))
+    expect(current()).toEqual(sessionOf("ses_a"))
     expect(fixture.messages.syncs).toEqual(["ses_a", "ses_a"])
     expect(fixture.pending.syncs).toEqual(["ses_a", "ses_a"])
     fixture.settle("ses_a", "/worktrees/moved")
     await flush()
-    expect(resolved(current())?.directory).toBe("/worktrees/moved")
+    expect(current()?.directory).toBe("/worktrees/moved")
     dispose()
   })
 })
@@ -117,7 +113,7 @@ test("starts metadata and messages in parallel once the route has a session ID",
     const [id, setId] = createSignal<string>()
     const current = createSessionResolution(id, () => fixture.sessions)
 
-    expect(current().status).toBe("idle")
+    expect(current()).toBeUndefined()
     await flush()
     expect(fixture.resolves).toEqual([])
     expect(fixture.messages.syncs).toEqual([])
@@ -126,13 +122,13 @@ test("starts metadata and messages in parallel once the route has a session ID",
     expect(fixture.resolves).toEqual(["ses_a"])
     expect(fixture.messages.syncs).toEqual(["ses_a"])
 
-    fixture.messages.resolve()
+    fixture.messages.resolve(undefined)
     await flush()
-    expect(current().status).toBe("resolving")
+    expect(current()).toBeUndefined()
 
     fixture.settle("ses_a")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
 
     dispose()
   })
@@ -150,11 +146,11 @@ test("message failure does not fail metadata resolution", async () => {
     await flush()
     fixture.messages.reject(new Error("message sync failed"))
     await flush()
-    expect(current().status).toBe("resolving")
+    expect(current()).toBeUndefined()
 
     fixture.settle("ses_a")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
 
     dispose()
   })
@@ -170,18 +166,20 @@ test("re-resolves when navigating to an uncached session without a remount", asy
     const current = createSessionResolution(id, () => fixture.sessions)
 
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
     expect(fixture.resolves).toEqual([])
     expect(fixture.messages.syncs).toEqual(["ses_a"])
 
-    setId("ses_b")
-    expect(current().status).toBe("resolving")
+    expect(() => {
+      setId("ses_b")
+      current()
+    }).not.toThrow()
     expect(fixture.resolves).toEqual(["ses_b"])
     expect(fixture.messages.syncs).toEqual(["ses_a", "ses_b"])
 
     fixture.settle("ses_b")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_b")
+    expect(current()?.id).toBe("ses_b")
 
     dispose()
   })
@@ -197,19 +195,19 @@ test("ignores a stale resolution failure after the target changes", async () => 
 
     await flush()
     setId("ses_b")
-    fixture.fail("ses_a", new Error("resolve failed"))
+    fixture.fail("ses_a", new Error("Session not found: ses_a"))
     await flush()
 
-    expect(current().status).toBe("resolving")
+    expect(() => current()).not.toThrow()
     fixture.settle("ses_b")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_b")
+    expect(current()?.id).toBe("ses_b")
 
     dispose()
   })
 })
 
-test("returning to a pruned session re-resolves instead of reporting not found", async () => {
+test("returning to a pruned session re-resolves instead of throwing not found", async () => {
   await createRoot(async (dispose) => {
     const fixture = createFixture()
     const [id, setId] = createSignal("ses_a")
@@ -224,21 +222,24 @@ test("returning to a pruned session re-resolves instead of reporting not found",
     await flush()
 
     fixture.remove("ses_a")
-    setId("ses_a")
-    expect(current().status).toBe("resolving")
+    expect(() => {
+      setId("ses_a")
+      current()
+    }).not.toThrow()
     expect(fixture.resolves).toEqual(["ses_a", "ses_b", "ses_a"])
     expect(fixture.messages.syncs).toEqual(["ses_a", "ses_b", "ses_a"])
 
     fixture.settle("ses_a")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
 
     dispose()
   })
 })
 
 // A resolution that fails while its session is unfocused must not leave a
-// poisoned status behind: revisiting that session retries cleanly.
+// poisoned status behind: revisiting that session retries cleanly instead of
+// rethrowing the stale failure before the retry can start.
 test("revisiting a session whose resolution failed while unfocused retries cleanly", async () => {
   await createRoot(async (dispose) => {
     const fixture = createFixture()
@@ -250,21 +251,23 @@ test("revisiting a session whose resolution failed while unfocused retries clean
     fixture.fail("ses_a", new Error("resolve failed"))
     await flush()
 
-    setId("ses_a")
-    expect(current().status).toBe("resolving")
+    expect(() => {
+      setId("ses_a")
+      current()
+    }).not.toThrow()
     expect(fixture.resolves).toEqual(["ses_a", "ses_b", "ses_a"])
     expect(fixture.messages.syncs).toEqual(["ses_a", "ses_b", "ses_a"])
 
     fixture.settle("ses_a")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
 
     dispose()
   })
 })
 
 // The session accessor is reactive: replacing the data store (for example after
-// the server context is rebuilt) must gate out the old store's results and
+// the server context is rebuilt) must gate out the old store's status and
 // re-resolve against the new one instead of fabricating a not-found.
 test("re-resolves against a replaced session store", async () => {
   await createRoot(async (dispose) => {
@@ -276,10 +279,12 @@ test("re-resolves against a replaced session store", async () => {
     await flush()
     first.settle("ses_a")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
 
-    setStore(second.sessions)
-    expect(current().status).toBe("resolving")
+    expect(() => {
+      setStore(second.sessions)
+      current()
+    }).not.toThrow()
     await flush()
     expect(second.resolves).toEqual(["ses_a"])
     expect(first.messages.syncs).toEqual(["ses_a"])
@@ -287,99 +292,33 @@ test("re-resolves against a replaced session store", async () => {
 
     second.settle("ses_a")
     await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
+    expect(current()?.id).toBe("ses_a")
 
     dispose()
   })
 })
 
-// The viewed session is pinned in the cache, so disappearing after it resolved
-// means it was deleted. The next tab on the same route still resolves.
-test("reports a deleted session as not found until the route targets another session", async () => {
+// The viewed session is pinned in the cache, so disappearing after settlement
+// means it was deleted; the boundary must show the not found fallback.
+test("throws not found when the settled session is deleted", async () => {
   await createRoot(async (dispose) => {
     const fixture = createFixture()
-    const [id, setId] = createSignal("ses_a")
-    const current = createSessionResolution(id, () => fixture.sessions)
-
-    await flush()
-    fixture.settle("ses_a")
-    await flush()
-    expect(resolved(current())?.id).toBe("ses_a")
-
-    fixture.remove("ses_a")
-    expect(current().status).toBe("not-found")
-
-    setId("ses_b")
-    expect(current().status).toBe("resolving")
-    fixture.settle("ses_b")
-    await flush()
-    expect(resolved(current())?.id).toBe("ses_b")
-
-    dispose()
-  })
-})
-
-// The tab promotion creates a new session and caches it before it settles; only the settled promotion loads it.
-test("a prepared session loads once its promotion settles, not when its cache entry appears", async () => {
-  await createRoot(async (dispose) => {
-    const fixture = createFixture()
-    const [pending, setPending] = createSignal<{ draft: string } | undefined>({ draft: "/draft" })
 
     const current = createSessionResolution(
       () => "ses_a",
       () => fixture.sessions,
-      { children: true, pending: () => pending() },
     )
 
-    expect(current().status).toBe("preparing")
+    await flush()
     fixture.settle("ses_a")
     await flush()
-    expect(current().status).toBe("preparing")
-    expect(fixture.resolves).toEqual([])
-    expect(fixture.messages.syncs).toEqual([])
+    expect(current()?.id).toBe("ses_a")
 
-    setPending(undefined)
-    expect(resolved(current())?.id).toBe("ses_a")
-    expect(fixture.resolves).toEqual(["ses_a"])
-    expect(fixture.messages.syncs).toEqual(["ses_a"])
+    expect(() => {
+      fixture.remove("ses_a")
+      current()
+    }).toThrow("Session not found: ses_a")
 
     dispose()
   })
-})
-
-test("an uncached session that never resolves shows as unreachable, and unmounting stops the timeout", () => {
-  jest.useFakeTimers()
-
-  createRoot((dispose) => {
-    const fixture = createFixture()
-    const [connection, setConnection] = createStore({ connected: false })
-
-    const current = createSessionResolution(
-      () => "ses_a",
-      () => fixture.sessions,
-      { connected: () => connection.connected },
-    )
-
-    jest.advanceTimersByTime(SESSION_RESOLUTION_TIMEOUT_MS - 1)
-    expect(current().status).toBe("resolving")
-    jest.advanceTimersByTime(1)
-    expect(current().status).toBe("unreachable")
-
-    // A reconnect retries with a fresh timeout.
-    setConnection("connected", true)
-    expect(current().status).toBe("resolving")
-    expect(fixture.resolves).toEqual(["ses_a"])
-    jest.advanceTimersByTime(SESSION_RESOLUTION_TIMEOUT_MS - 1)
-    expect(current().status).toBe("resolving")
-    jest.advanceTimersByTime(1)
-    expect(current().status).toBe("unreachable")
-
-    setConnection("connected", false)
-    setConnection("connected", true)
-    dispose()
-    jest.advanceTimersByTime(SESSION_RESOLUTION_TIMEOUT_MS)
-    expect(current().status).toBe("idle")
-  })
-
-  jest.useRealTimers()
 })

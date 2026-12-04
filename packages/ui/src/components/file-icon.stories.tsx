@@ -1,7 +1,7 @@
+// @ts-nocheck
 import { For } from "solid-js"
-import { FileIcon, type FileIconProps } from "./file-icon"
-
-type Args = FileIconProps["node"] & Pick<FileIconProps, "expanded" | "mono">
+import * as mod from "./file-icon"
+import { create } from "../storybook/scaffold"
 
 const docs = `### Overview
 File and folder icon renderer based on file name and extension.
@@ -26,13 +26,19 @@ Use in file trees and lists.
 
 `
 
+const story = create({
+  title: "UI/FileIcon",
+  mod,
+  args: {
+    node: { path: "package.json", type: "file" },
+    mono: true,
+  },
+})
+
 export default {
   title: "UI/FileIcon",
   id: "components-file-icon",
-  component: FileIcon,
-  args: { path: "package.json", type: "file", expanded: false, mono: true },
-  argTypes: { type: { control: "select", options: ["file", "directory"] } },
-  render: (args: Args) => <FileIcon node={args} expanded={args.expanded} mono={args.mono} />,
+  component: story.meta.component,
   tags: ["autodocs"],
   parameters: {
     docs: {
@@ -43,22 +49,20 @@ export default {
   },
 }
 
-export const Basic = {}
+export const Basic = story.Basic
 
 export const Folder = {
   args: {
-    path: "src",
-    type: "directory",
+    node: { path: "src", type: "directory" },
     expanded: true,
     mono: false,
   },
 }
 
 export const Samples = {
-  args: { path: "README.md", mono: false },
-  render: (args: Args) => {
+  render: () => {
     const items = [
-      args,
+      { path: "README.md", type: "file" },
       { path: "package.json", type: "file" },
       { path: "tsconfig.json", type: "file" },
       { path: "index.ts", type: "file" },
@@ -82,7 +86,7 @@ export const Samples = {
         <For each={items}>
           {(node) => (
             <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
-              <FileIcon node={node} mono={args.mono} expanded={args.expanded} />
+              <mod.FileIcon node={{ path: node.path, type: node.type }} mono={false} />
               <div style={{ "font-size": "12px", color: "var(--text-weak)" }}>{node.path}</div>
             </div>
           )}

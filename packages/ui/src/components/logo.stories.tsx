@@ -1,4 +1,5 @@
-import { Logo, Mark, Splash } from "./logo"
+// @ts-nocheck
+import * as mod from "./logo"
 
 const docs = `### Overview
 OpenCode logo assets: mark, splash, and wordmark.
@@ -6,7 +7,7 @@ OpenCode logo assets: mark, splash, and wordmark.
 Use Mark for compact spaces, Logo for headers, Splash for hero sections.
 
 ### API
-- \`Mark\`, \`Splash\`, and \`Logo\` accept a CSS class for sizing. \`Splash\` also accepts a ref.
+- \`Mark\`, \`Splash\`, and \`Logo\` components accept standard SVG props.
 
 ### Variants and states
 - Multiple logo variants for different contexts.
@@ -25,7 +26,7 @@ Use Mark for compact spaces, Logo for headers, Splash for hero sections.
 export default {
   title: "UI/Logo",
   id: "components-logo",
-  component: Logo,
+  component: mod.Logo,
   tags: ["autodocs"],
   parameters: {
     docs: {
@@ -41,22 +42,16 @@ export const Basic = {
     <div style={{ display: "grid", gap: "16px", "align-items": "start" }}>
       <div>
         <div style={{ color: "var(--text-weak)", "font-size": "12px" }}>Mark</div>
-        <Mark />
+        <mod.Mark />
       </div>
       <div>
         <div style={{ color: "var(--text-weak)", "font-size": "12px" }}>Splash</div>
-        <Splash class="h-[100px] w-20" />
+        <mod.Splash style={{ width: "80px", height: "100px" }} />
       </div>
       <div>
         <div style={{ color: "var(--text-weak)", "font-size": "12px" }}>Logo</div>
-        <Logo class="w-[200px]" />
+        <mod.Logo style={{ width: "200px" }} />
       </div>
     </div>
   ),
 }
-
-export const CompactMark = { render: () => <Mark /> }
-
-export const SplashMark = { render: () => <Splash class="h-[100px] w-20" /> }
-
-export const Wordmark = { render: () => <Logo class="w-[200px]" /> }

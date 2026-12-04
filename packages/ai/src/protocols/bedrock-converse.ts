@@ -13,7 +13,6 @@ import {
   type LLMRequest,
   type LanguageModel,
   type ProviderMetadata,
-  type ProviderOptions,
   type ReasoningPart,
   type ToolCallPart,
   type ToolDefinition,
@@ -24,9 +23,8 @@ import { classifyProviderFailure } from "../provider-error.js"
 import { JsonObject, optionalArray, ProviderShared } from "./shared.js"
 import { BedrockAuth } from "./utils/bedrock-auth.js"
 import { BedrockCache } from "./utils/bedrock-cache.js"
-import { warnDropped } from "./utils/cache.js"
 import { BedrockMedia } from "./utils/bedrock-media.js"
-import { claudeVersion, supportsThinkingBlockBinding, THINKING_BINDING_BETA } from "./utils/claude-model.js"
+import { supportsThinkingBlockBinding, THINKING_BINDING_BETA } from "./utils/claude-model.js"
 import { Lifecycle } from "./utils/lifecycle.js"
 import { MistralToolID } from "./utils/mistral-tool-id.js"
 import { ToolStream } from "./utils/tool-stream.js"
@@ -127,12 +125,6 @@ const BedrockToolChoice = Schema.Union([
   Schema.Struct({ tool: Schema.Struct({ name: Schema.String }) }),
 ])
 
-// Value sets from the Converse API reference. Unknown values pass through for forward compatibility.
-const ServiceTierType = ProviderShared.knownString<"priority" | "default" | "flex" | "reserved">()
-const GuardrailTrace = ProviderShared.knownString<"enabled" | "disabled" | "enabled_full">()
-const GuardrailStreamProcessingMode = ProviderShared.knownString<"sync" | "async">()
-const TextFormatType = ProviderShared.knownString<"json_schema">()
-
 const BedrockBodyFields = {
   modelId: Schema.String,
   messages: Schema.Array(BedrockMessage),
@@ -152,30 +144,6 @@ const BedrockBodyFields = {
     }),
   ),
   additionalModelRequestFields: Schema.optional(JsonObject),
-  serviceTier: Schema.optional(Schema.Struct({ type: ServiceTierType })),
-  guardrailConfig: Schema.optional(
-    Schema.Struct({
-      guardrailIdentifier: Schema.String,
-      guardrailVersion: Schema.String,
-      trace: Schema.optional(GuardrailTrace),
-      streamProcessingMode: Schema.optional(GuardrailStreamProcessingMode),
-    }),
-  ),
-  outputConfig: Schema.optional(
-    Schema.Struct({
-      textFormat: Schema.Struct({
-        type: TextFormatType,
-        structure: Schema.Struct({
-          jsonSchema: Schema.Struct({
-            schema: Schema.String,
-            name: Schema.optional(Schema.String),
-            description: Schema.optional(Schema.String),
-          }),
-        }),
-      }),
-    }),
-  ),
-  requestMetadata: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 }
 const BedrockConverseBody = Schema.Struct(BedrockBodyFields)
 export type BedrockConverseBody = Schema.Schema.Type<typeof BedrockConverseBody>
@@ -293,12 +261,12 @@ const providerMetadata = (key: string, metadata: Record<string, unknown>): Provi
 const reasoningSignature = (part: ReasoningPart, providerMetadataKey: string) => {
   const metadata = part.providerMetadata?.[providerMetadataKey]
   if (part.encrypted !== undefined) return part.encrypted
-  if (typeof metadata?.signature === "string") return metadata.signature
+  if (ProviderShared.isRecord(metadata) && typeof metadata.signature === "string") return metadata.signature
 }
 
 const reasoningRedactedData = (part: ReasoningPart, providerMetadataKey: string) => {
   const metadata = part.providerMetadata?.[providerMetadataKey]
-  if (typeof metadata?.redactedData === "string") return metadata.redactedData
+  if (ProviderShared.isRecord(metadata) && typeof metadata.redactedData === "string") return metadata.redactedData
 }
 
 const removeEmptyToolInputKeys = (input: unknown): unknown => {
@@ -312,13 +280,16 @@ const removeEmptyToolInputKeys = (input: unknown): unknown => {
 const lowerToolCall = (part: ToolCallPart, normalizeID: (id: string) => string): BedrockToolUseBlock => ({
   toolUse: {
     toolUseId: normalizeID(part.id),
-    // Converse rejects replayed names over 64 characters; flattenRequest already fixed invalid characters.
-    name: part.name.slice(0, 64),
+    // Models can emit names that Converse rejects when replayed in history.
+    name: part.name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "_",
     input: removeEmptyToolInputKeys(part.input),
   },
 })
 
-const lowerToolResultContent = Effect.fnUntraced(function* (part: ToolResultPart, documentNames: Set<string>) {
+const lowerToolResultContent = Effect.fnUntraced(function* (
+  part: ToolResultPart,
+  documentNames: Set<string>,
+) {
   if (part.result.type === "text" || part.result.type === "error")
     return [{ text: ProviderShared.toolResultText(part) }]
   if (part.result.type === "json") return [{ json: part.result.value }]
@@ -352,12 +323,15 @@ const lowerToolResult = Effect.fnUntraced(function* (
 // Keep Claude and Nova tool-result images inline; put other models' images beside the result.
 const keepToolImagesInline = (id: string) => id.includes("anthropic.claude-") || id.includes("amazon.nova-")
 
-const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoints: BedrockCache.Breakpoints) {
+const lowerMessages = Effect.fnUntraced(function* (
+  request: LLMRequest,
+  breakpoints: BedrockCache.Breakpoints,
+) {
   const messages: BedrockMessage[] = []
   const documentNames = new Set<string>()
   // Mistral can reject replay IDs even when they satisfy Converse's broader ID syntax.
   const normalizeID = request.model.id.includes("mistral.") ? MistralToolID.normalizer(request) : (id: string) => id
-  const providerMetadataKey = request.model.route.providerMetadataKey ?? request.model.provider
+  const providerMetadataKey = request.model.route.providerMetadataKey ?? String(request.model.provider)
   const hoistImages = !keepToolImagesInline(request.model.id)
   // Bedrock expects parallel tool results before any images hoisted beside them.
   const pendingImages: BedrockMedia.ImageBlock[] = []
@@ -384,6 +358,8 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
     if (message.role === "user") {
       const content: BedrockUserBlock[] = []
       for (const part of message.content) {
+        if (!ProviderShared.supportsContent(part, ["text", "media"]))
+          return yield* ProviderShared.unsupportedContent("Bedrock Converse", "user", ["text", "media"])
         if (part.type === "text") {
           content.push(...textWithCache(breakpoints, part.text, part.cache))
           continue
@@ -420,7 +396,12 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
             content.push({ reasoningContent: { redactedContent: redactedData } })
             continue
           }
-          if (signature === undefined || signature.trim().length === 0) continue
+          if (signature === undefined || signature.trim().length === 0) {
+            // Interrupted streams and model switches can leave unsigned reasoning.
+            // Preserve readable history as text rather than replay invalid reasoningContent.
+            if (part.text.trim().length > 0) content.push(...textWithCache(breakpoints, part.text, part.cache))
+            continue
+          }
           content.push({ reasoningContent: { reasoningText: { text: part.text, signature } } })
           continue
         }
@@ -435,6 +416,8 @@ const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, breakpoi
 
     const content: BedrockUserBlock[] = []
     for (const part of message.content) {
+      if (!ProviderShared.supportsContent(part, ["tool-result"]))
+        return yield* ProviderShared.unsupportedContent("Bedrock Converse", "tool", ["tool-result"])
       const result = yield* lowerToolResult(part, documentNames, normalizeID)
       const images: BedrockMedia.ImageBlock[] = hoistImages
         ? result.toolResult.content.filter((item) => "image" in item)
@@ -484,57 +467,10 @@ const isHighReasoningEffort = Schema.is(
   }),
 )
 
-// Claude 4.6+ pairs effort with adaptive thinking; earlier Claude models take effort beside a manual budget.
-const supportsAdaptiveThinking = (model: LanguageModel) => {
-  const version = claudeVersion(model.id)
-  return version !== undefined && (version.major > 4 || (version.major === 4 && version.minor >= 6))
-}
-
-const effortFields = (model: LanguageModel, effort: string) => {
-  if (model.id.includes("anthropic")) return { output_config: { effort } }
-  // gpt-oss takes the flat chat-completions spelling; newer OpenAI and xAI models take the Responses one.
-  if (model.id.includes("openai.gpt-oss")) return { reasoning_effort: effort }
-  if (model.id.includes("openai.") || model.id.includes("xai.")) return { reasoning: { effort } }
-  return { reasoningConfig: { type: "enabled", maxReasoningEffort: effort } }
-}
-
 const Options = Schema.Struct({
-  /** Claude thinking. `adaptive` and `disabled` apply to Claude models only. */
-  thinking: Schema.optional(
-    Schema.Union([
-      Schema.Struct({ type: Schema.Literal("enabled"), budgetTokens: Schema.Number }),
-      Schema.Struct({
-        type: Schema.Literal("adaptive"),
-        display: Schema.optional(ProviderShared.knownString<"summarized" | "omitted">()),
-      }),
-      Schema.Struct({ type: Schema.Literal("disabled") }),
-    ]),
-  ),
-  /** Reasoning effort, sent in the field each model family reads. */
-  effort: Schema.optional(ProviderShared.knownString<"low" | "medium" | "high" | "xhigh" | "max">()),
-  serviceTier: Schema.optional(ServiceTierType),
-  /** Constrains the response text to a JSON schema. */
-  outputFormat: Schema.optional(
-    Schema.Struct({
-      type: TextFormatType,
-      schema: JsonObject,
-      name: Schema.optional(Schema.String),
-      description: Schema.optional(Schema.String),
-    }),
-  ),
-  guardrail: Schema.optional(
-    Schema.Struct({
-      identifier: Schema.String,
-      version: Schema.String,
-      trace: Schema.optional(GuardrailTrace),
-      streamProcessingMode: Schema.optional(GuardrailStreamProcessingMode),
-    }),
-  ),
-  /** Key-value pairs for filtering invocation logs. */
-  requestMetadata: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  thinking: Schema.optional(Schema.Struct({ type: Schema.Literal("enabled"), budgetTokens: Schema.Number })),
 })
-/** Caller-facing provider options; unknown keys are accepted and ignored. */
-export type OptionsInput = ProviderOptions & typeof Options.Encoded
+export type OptionsInput = typeof Options.Type
 const decodeOptions = ProviderShared.validateWith(Schema.decodeUnknownEffect(Options))
 // Claude on Bedrock requires the thinking budget below `maxTokens`, with a minimum of 1,024.
 const MIN_THINKING_BUDGET = 1_024
@@ -550,7 +486,7 @@ const isThinkingDisabled = Schema.is(
 // Claude 5.1+ binds each thinking signature to the prefix above it. Ask Bedrock to drop the affected blocks instead of
 // failing when that prefix changes. `http.body` overlays this field by field, so callers can still override it.
 const applyThinkingBindingDefault = (request: LLMRequest, thinking: Readonly<Record<string, unknown>> | undefined) => {
-  if (thinking?.type === "disabled" || isThinkingDisabled(request.http?.body)) return thinking
+  if (isThinkingDisabled(request.http?.body)) return thinking
   if (!supportsThinkingBlockBinding(request.model)) return thinking
   return {
     ...(thinking ?? { type: "adaptive" as const }),
@@ -560,63 +496,56 @@ const applyThinkingBindingDefault = (request: LLMRequest, thinking: Readonly<Rec
 
 const fromRequest = Effect.fn("BedrockConverse.fromRequest")(function* (request: LLMRequest) {
   const toolChoice = request.toolChoice ? yield* lowerToolChoice(request.toolChoice) : undefined
-  const definitions = ProviderShared.flattenTools(request.tools)
+  const flattened = ProviderShared.flattenToolRequest(request)
+  const generation = request.generation
   const options = yield* decodeOptions(request.providerOptions ?? {})
   const maxTokens =
-    isNova2(request.model) && (options.effort === "high" || isHighReasoningEffort(request.http?.body))
-      ? undefined
-      : request.maxTokens
+    isNova2(request.model) && isHighReasoningEffort(request.http?.body) ? undefined : generation?.maxTokens
   const thinking = applyThinkingBindingDefault(
     request,
-    (() => {
-      if (options.thinking?.type === "enabled")
-        return {
+    options.thinking === undefined
+      ? undefined
+      : {
           type: "enabled",
           budget_tokens: ProviderShared.fitThinkingBudget(
             options.thinking.budgetTokens,
             maxTokens,
             MIN_THINKING_BUDGET,
           ),
-        }
-      if (options.thinking !== undefined) return options.thinking
-      if (options.effort !== undefined && supportsAdaptiveThinking(request.model)) return { type: "adaptive" }
-    })(),
+        },
   )
-  const additionalModelRequestFields = {
-    ...(request.topK === undefined ? {} : { top_k: request.topK }),
-    ...(thinking === undefined ? {} : { thinking }),
-    ...(options.effort === undefined ? {} : effortFields(request.model, options.effort)),
-    // Converse takes Anthropic betas in the body, and Bedrock rejects `block_binding` without this one.
-    ...(thinking?.block_binding === undefined ? {} : { anthropic_beta: [THINKING_BINDING_BETA] }),
-  }
   // Bedrock-Claude shares Anthropic's 4-breakpoint cap. Spend the budget in
   // tools → system → messages order to favour the highest-impact prefixes.
   const breakpoints = BedrockCache.breakpoints(request.model)
   const toolConfig = (() => {
-    if (definitions.length === 0) return undefined
+    if (flattened.tools.length === 0) return undefined
     return {
-      tools: lowerTools(breakpoints, definitions),
+      tools: lowerTools(breakpoints, flattened.tools),
       // Converse has no native "none". Keep definitions stable for prompt
       // caching and omit only the unsupported choice.
       toolChoice,
     }
   })()
   const system = lowerSystem(breakpoints, request.system)
-  const messages = yield* lowerMessages(request, breakpoints)
-  yield* warnDropped(breakpoints, "Bedrock Converse", BedrockCache.BEDROCK_BREAKPOINT_CAP)
+  const messages = yield* lowerMessages(flattened.request, breakpoints)
+  if (breakpoints.dropped > 0) {
+    yield* Effect.logWarning(
+      `Bedrock Converse: dropped ${breakpoints.dropped} cache breakpoint(s); the API allows at most ${BedrockCache.BEDROCK_BREAKPOINT_CAP} per request.`,
+    )
+  }
   const inferenceConfig = (() => {
     if (
       maxTokens === undefined &&
-      request.temperature === undefined &&
-      request.topP === undefined &&
-      (request.stop === undefined || request.stop.length === 0)
+      generation?.temperature === undefined &&
+      generation?.topP === undefined &&
+      (generation?.stop === undefined || generation.stop.length === 0)
     )
       return undefined
     return {
       maxTokens,
-      temperature: request.temperature,
-      topP: request.topP,
-      stopSequences: request.stop,
+      temperature: generation?.temperature,
+      topP: generation?.topP,
+      stopSequences: generation?.stop,
     }
   })()
   return {
@@ -625,36 +554,17 @@ const fromRequest = Effect.fn("BedrockConverse.fromRequest")(function* (request:
     system,
     inferenceConfig,
     toolConfig,
-    // Converse's base inferenceConfig has no topK, thinking or effort; models accept them
+    // Converse's base inferenceConfig has no topK or thinking; Anthropic/Nova accept them
     // as model-specific fields, so they go through additionalModelRequestFields.
     additionalModelRequestFields:
-      Object.keys(additionalModelRequestFields).length === 0 ? undefined : additionalModelRequestFields,
-    serviceTier: options.serviceTier === undefined ? undefined : { type: options.serviceTier },
-    guardrailConfig:
-      options.guardrail === undefined
+      generation?.topK === undefined && thinking === undefined
         ? undefined
         : {
-            guardrailIdentifier: options.guardrail.identifier,
-            guardrailVersion: options.guardrail.version,
-            trace: options.guardrail.trace,
-            streamProcessingMode: options.guardrail.streamProcessingMode,
+            ...(generation?.topK === undefined ? {} : { top_k: generation.topK }),
+            ...(thinking === undefined ? {} : { thinking }),
+            // Converse takes Anthropic betas in the body, and Bedrock rejects `block_binding` without this one.
+            ...(thinking?.block_binding === undefined ? {} : { anthropic_beta: [THINKING_BINDING_BETA] }),
           },
-    outputConfig:
-      options.outputFormat === undefined
-        ? undefined
-        : {
-            textFormat: {
-              type: options.outputFormat.type,
-              structure: {
-                jsonSchema: {
-                  schema: ProviderShared.encodeJson(options.outputFormat.schema),
-                  name: options.outputFormat.name,
-                  description: options.outputFormat.description,
-                },
-              },
-            },
-          },
-    requestMetadata: options.requestMetadata,
   }
 })
 
@@ -896,7 +806,6 @@ const step = (state: ParserState, event: BedrockEvent) =>
       return yield* new AIError({
         reason: classifyProviderFailure({
           message,
-          status: event.exception.details.originalStatusCode,
           rawBody: body,
         }),
       })
@@ -950,9 +859,9 @@ export const protocol = Protocol.make({
     from: fromRequest,
   },
   stream: {
-    event: BedrockEventStream.Frame.pipe(Schema.decodeTo(BedrockEvent)),
+    event: BedrockEvent,
     initial: (request) => ({
-      providerMetadataKey: request.model.route.providerMetadataKey ?? request.model.provider,
+      providerMetadataKey: request.model.route.providerMetadataKey ?? String(request.model.provider),
       tools: ToolStream.empty<number>(),
       finishReason: undefined,
       usage: undefined,
@@ -980,5 +889,7 @@ export const route = Route.make({
   auth: BedrockAuth.auth,
   framing,
 })
+
+export const sigV4Auth = BedrockAuth.sigV4
 
 export * as BedrockConverse from "./bedrock-converse.js"

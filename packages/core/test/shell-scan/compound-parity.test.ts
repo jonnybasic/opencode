@@ -26,10 +26,11 @@ describe("compound function acceptance", () => {
           const name = head.includes("probe-name") ? "probe-name" : "probe"
           const source = context(`${head} ${body}; ${name}`)
           test(`${shell}: ${source}`, async () => {
-            const braced = await Effect.runPromise(
+            // Braces preserve the function's behavior, but avoid Tree-sitter's recovery artifacts.
+            const legacy = await Effect.runPromise(
               ShellParse.scan(context(`${head} { ${body}; }; ${name}`), shell, "/workspace"),
             )
-            expect(await Effect.runPromise(ShellParse.scan(source, shell, "/workspace"))).toEqual(braced)
+            expect(await Effect.runPromise(ShellParse.scanPortable(source, shell, "/workspace"))).toEqual(legacy)
           })
         }
   }
@@ -78,8 +79,8 @@ describe("Zsh parenthesized loop acceptance", () => {
     for (const context of contexts) {
       const source = context(fixture.source)
       test(source, async () => {
-        const equivalent = await Effect.runPromise(ShellParse.scan(context(fixture.equivalent), "zsh", "/workspace"))
-        expect(await Effect.runPromise(ShellParse.scan(source, "zsh", "/workspace"))).toEqual(equivalent)
+        const legacy = await Effect.runPromise(ShellParse.scan(context(fixture.equivalent), "zsh", "/workspace"))
+        expect(await Effect.runPromise(ShellParse.scanPortable(source, "zsh", "/workspace"))).toEqual(legacy)
       })
     }
 

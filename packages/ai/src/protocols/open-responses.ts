@@ -14,10 +14,8 @@ import {
   type ReasoningPart,
   type TextPart,
   type ToolCallPart,
-  type ToolChanges,
   type ToolDefinition,
   type ToolResultPart,
-  type UserMessage,
 } from "../schema/index.js"
 import type { Media } from "../media.js"
 import {
@@ -31,11 +29,9 @@ import {
 } from "./shared.js"
 import { classifyProviderFailure } from "../provider-error.js"
 import { effortUpdate } from "../effort-updates.js"
-import { toolsUpdate } from "../tool-updates.js"
 import { OpenResponsesOptions } from "./utils/open-responses-options.js"
 import { Lifecycle } from "./utils/lifecycle.js"
 import { ToolStream } from "./utils/tool-stream.js"
-import { OpenAIFreeform } from "./openai-freeform.js"
 
 const ADAPTER = "open-responses"
 const NAME = "Open Responses"
@@ -55,7 +51,7 @@ export const OpenResponsesInputImage = Schema.Struct({
 })
 export const OpenResponsesInputFile = Schema.Struct({
   type: Schema.tag("input_file"),
-  filename: Schema.optional(Schema.String),
+  filename: Schema.String,
   detail: Schema.optional(Schema.String),
   file_data: Schema.optional(Schema.String),
   file_url: Schema.optional(Schema.String),
@@ -64,7 +60,7 @@ const OpenResponsesInputVideo = Schema.Struct({
   type: Schema.tag("input_video"),
   video_url: Schema.String,
 })
-const MediaInput = Schema.Union([OpenResponsesInputImage, OpenResponsesInputFile, OpenResponsesInputVideo])
+const MediaInput = Schema.Union([OpenResponsesInputImage, OpenResponsesInputFile])
 export type MediaInput = Schema.Schema.Type<typeof MediaInput>
 const OpenResponsesInputContent = Schema.Union([OpenResponsesInputText, MediaInput])
 
@@ -191,49 +187,9 @@ export const HostedToolReplay = Schema.StructWithRest(
 )
 export type HostedToolReplayItem = Schema.Schema.Type<typeof HostedToolReplay>
 
-export const Tool = Schema.Struct({
-  type: Schema.tag("function"),
-  name: Schema.String,
-  description: Schema.String,
-  parameters: JsonObject,
-  strict: Schema.optional(Schema.Boolean),
-})
-
-export const CustomTool = Schema.Struct({
-  type: Schema.tag("custom"),
-  name: Schema.String,
-  description: Schema.String,
-  format: Schema.Union([
-    Schema.Struct({ type: Schema.tag("text") }),
-    Schema.Struct({
-      type: Schema.tag("grammar"),
-      syntax: Schema.Literals(["lark", "regex"]),
-      definition: Schema.String,
-    }),
-  ]),
-})
-
-export const HostedTool = Schema.StructWithRest(
-  Schema.Struct({
-    type: Schema.String,
-  }),
-  [JsonObject],
-)
-export type HostedTool = Schema.Schema.Type<typeof HostedTool>
-
-const NamedTool = Schema.Struct({ type: Schema.Literals(["function", "custom"]), name: Schema.String })
-
-// Tools added mid-conversation. Only the OpenAI extension lowers it; other hosts fold tool updates.
-export const AdditionalTools = Schema.Struct({
-  type: Schema.Literal("additional_tools"),
-  role: Schema.Literal("developer"),
-  tools: Schema.Array(Schema.Union([Tool, CustomTool, HostedTool])),
-})
-
 export const InputItem = Schema.Union([
   CompactionItem,
   ConfigurationUpdate,
-  AdditionalTools,
   Schema.Struct({ type: Schema.tag("message"), role: Schema.tag("system"), content: Schema.String }),
   Schema.Struct({ type: Schema.tag("message"), role: Schema.tag("developer"), content: Schema.String }),
   Schema.Struct({
@@ -261,16 +217,9 @@ export const InputItem = Schema.Union([
     arguments: Schema.String,
   }),
   Schema.Struct({
-    type: Schema.Literals(["function_call_output", "custom_tool_call_output"]),
+    type: Schema.tag("function_call_output"),
     call_id: Schema.String,
     output: OpenResponsesFunctionCallOutput,
-  }),
-  Schema.Struct({
-    type: Schema.tag("custom_tool_call"),
-    id: Schema.optionalKey(Schema.String),
-    call_id: Schema.String,
-    name: Schema.String,
-    input: Schema.String,
   }),
   HostedToolItem,
   HostedToolReplay,
@@ -285,13 +234,29 @@ type OpenResponsesReasoningInput = {
   summary: Array<{ type: "summary_text"; text: string }>
   encrypted_content?: string | null
 }
+export const Tool = Schema.Struct({
+  type: Schema.tag("function"),
+  name: Schema.String,
+  description: Schema.String,
+  parameters: JsonObject,
+  strict: Schema.optional(Schema.Boolean),
+})
+
+export const HostedTool = Schema.StructWithRest(
+  Schema.Struct({
+    type: Schema.String,
+  }),
+  [JsonObject],
+)
+export type HostedTool = Schema.Schema.Type<typeof HostedTool>
+
 export const ToolChoice = Schema.Union([
   Schema.Literals(["auto", "none", "required"]),
-  NamedTool,
+  Schema.Struct({ type: Schema.tag("function"), name: Schema.String }),
   Schema.Struct({
     type: Schema.tag("allowed_tools"),
     mode: Schema.Literals(["auto", "none", "required"]),
-    tools: Schema.Array(NamedTool),
+    tools: Schema.Array(Schema.Struct({ type: Schema.tag("function"), name: Schema.String })),
   }),
 ])
 
@@ -303,7 +268,7 @@ export const coreFields = {
   model: Schema.String,
   input: Schema.Array(InputItem),
   instructions: Schema.optional(Schema.String),
-  tools: optionalArray(Schema.Union([Tool, CustomTool, HostedTool])),
+  tools: optionalArray(Schema.Union([Tool, HostedTool])),
   tool_choice: Schema.optional(ToolChoice),
   store: Schema.optional(Schema.Boolean),
   metadata: Schema.optional(Schema.Record(Schema.String, Schema.String)),
@@ -444,8 +409,6 @@ export interface ProviderAdapter {
     readonly request: LLMRequest
   }) => MediaInput | undefined
   readonly restoreHostedToolItem?: (item: unknown) => HostedToolReplayItem | undefined
-  /** Lowers a `Message.tools(...)` marker sent in place; routes without it must fold tool updates. */
-  readonly lowerToolChanges?: (changes: ToolChanges) => Effect.Effect<ReadonlyArray<OpenResponsesInputItem>, AIError>
 }
 
 const BASE_ADAPTER: ProviderAdapter = { id: ADAPTER, name: NAME }
@@ -457,7 +420,6 @@ export interface ParserState {
   readonly name: string
   readonly providerMetadataKey: string
   readonly tools: ToolStream.State<string>
-  readonly custom: ReadonlyMap<string, OpenAIFreeform.Custom>
   readonly hasFunctionCall: boolean
   readonly lifecycle: Lifecycle.State
   readonly outputItems: Readonly<Record<number, string>>
@@ -495,73 +457,32 @@ export const lowerTool = Effect.fnUntraced(function* (protocolName: string, tool
   }
 })
 
-export const lowerCustomTool = (tool: ToolDefinition, custom: OpenAIFreeform.Custom) => {
-  const grammar = OpenAIFreeform.grammar(custom.format)
-  return {
-    type: "custom" as const,
-    name: tool.name,
-    description: tool.description,
-    format: grammar ? { type: "grammar" as const, ...grammar } : { type: "text" as const },
-  }
-}
-
-export const lowerTools = (
-  tools: ReadonlyArray<ToolDefinition>,
-  adapter: ProviderAdapter,
-  custom: ReadonlyMap<string, OpenAIFreeform.Custom>,
-) =>
+export const lowerTools = (tools: ReadonlyArray<ToolDefinition>, adapter: ProviderAdapter) =>
   Effect.forEach(
     tools,
-    (tool): Effect.Effect<Schema.Schema.Type<typeof Tool | typeof CustomTool> | HostedTool, AIError> => {
-      if (tool.native !== undefined && adapter.nativeTool) return adapter.nativeTool(tool.native)
-      const definition = custom.get(tool.name)
-      return definition ? Effect.succeed(lowerCustomTool(tool, definition)) : lowerTool(adapter.name, tool)
-    },
+    (tool): Effect.Effect<Schema.Schema.Type<typeof Tool> | HostedTool, AIError> =>
+      tool.native !== undefined && adapter.nativeTool ? adapter.nativeTool(tool.native) : lowerTool(adapter.name, tool),
   )
 
-export const namedTool = (name: string, custom: ReadonlyMap<string, OpenAIFreeform.Custom>) => ({
-  type: custom.has(name) ? ("custom" as const) : ("function" as const),
-  name,
-})
-
-export const lowerToolChoice = (
-  protocolName: string,
-  toolChoice: NonNullable<LLMRequest["toolChoice"]>,
-  custom: ReadonlyMap<string, OpenAIFreeform.Custom>,
-) =>
+export const lowerToolChoice = (protocolName: string, toolChoice: NonNullable<LLMRequest["toolChoice"]>) =>
   ProviderShared.matchToolChoice(protocolName, toolChoice, {
     auto: () => "auto" as const,
     none: () => "none" as const,
     required: () => "required" as const,
-    tool: (toolName) => namedTool(toolName, custom),
+    tool: (toolName) => ({ type: "function" as const, name: toolName }),
   })
 
 // Server-issued item ids need a nonempty prefix and suffix, but the prefix is
 // provider-defined and does not necessarily identify the item's semantic type.
 const itemID = (providerMetadata: ProviderMetadata | undefined, providerMetadataKey: string) => {
   const metadata = providerMetadata?.[providerMetadataKey]
-  if (!metadata || typeof metadata.itemId !== "string") return undefined
+  if (!ProviderShared.isRecord(metadata) || typeof metadata.itemId !== "string") return undefined
   const separator = metadata.itemId.indexOf("_")
   return separator > 0 && separator < metadata.itemId.length - 1 ? metadata.itemId : undefined
 }
 
-// A call replays as the type its tool is declared with now; the item id only survives when that type is unchanged.
-const lowerToolCall = (
-  part: ToolCallPart,
-  providerMetadataKey: string,
-  custom: OpenAIFreeform.Custom | undefined,
-): OpenResponsesInputItem => {
-  const id = OpenAIFreeform.keepsItemID(part.providerMetadata, providerMetadataKey, custom !== undefined)
-    ? itemID(part.providerMetadata, providerMetadataKey)
-    : undefined
-  if (custom)
-    return {
-      type: "custom_tool_call",
-      ...(id === undefined ? {} : { id }),
-      call_id: part.id,
-      name: part.name,
-      input: OpenAIFreeform.toRaw(custom, part.input),
-    }
+const lowerToolCall = (part: ToolCallPart, providerMetadataKey: string): OpenResponsesInputItem => {
+  const id = itemID(part.providerMetadata, providerMetadataKey)
   return {
     type: "function_call",
     ...(id === undefined ? {} : { id }),
@@ -574,7 +495,7 @@ const lowerToolCall = (
 
 const lowerReasoning = (part: ReasoningPart, providerMetadataKey: string): OpenResponsesReasoningInput | undefined => {
   const metadata = part.providerMetadata?.[providerMetadataKey]
-  if (!metadata) return undefined
+  if (!ProviderShared.isRecord(metadata)) return undefined
   const id = itemID(part.providerMetadata, providerMetadataKey)
   const encryptedContent =
     typeof metadata.reasoningEncryptedContent === "string" || metadata.reasoningEncryptedContent === null
@@ -592,7 +513,12 @@ const lowerReasoning = (part: ReasoningPart, providerMetadataKey: string): OpenR
 const decodeImageDetail = ProviderShared.validateWith(Schema.decodeUnknownEffect(OpenResponsesInputImage.fields.detail))
 const decodeMessageMetadata = ProviderShared.validateWith(Schema.decodeUnknownEffect(MessageMetadata))
 
-const lowerMedia = Effect.fnUntraced(function* (part: MediaPart, request: LLMRequest, adapter: ProviderAdapter) {
+const lowerMedia = Effect.fnUntraced(function* (
+  part: MediaPart,
+  request: LLMRequest,
+  adapter: ProviderAdapter,
+  target: "message" | "tool-result",
+) {
   const media = part.media.inline()
   const providerMedia = adapter.lowerMedia?.({ part, media, request })
   if (providerMedia) return providerMedia
@@ -602,13 +528,13 @@ const lowerMedia = Effect.fnUntraced(function* (part: MediaPart, request: LLMReq
   const url = ProviderShared.mediaUrl(part.media)
   const location = url ?? (yield* ProviderShared.requireInlineMedia(adapter.name, part.media)).dataUrl
   if (part.media.kind !== "image") {
-    if (part.media.kind === "video") return { type: "input_video" as const, video_url: location }
-    if (url) return { type: "input_file" as const, file_url: url, detail }
+    if (target === "tool-result" && part.media.kind === "video")
+      return { type: "input_video" as const, video_url: location }
     return {
       type: "input_file" as const,
       filename: part.filename ?? (mime === "application/pdf" ? "document.pdf" : "file"),
       detail,
-      file_data: location,
+      ...(url ? { file_url: url } : { file_data: location }),
     }
   }
   return {
@@ -619,12 +545,20 @@ const lowerMedia = Effect.fnUntraced(function* (part: MediaPart, request: LLMReq
 })
 
 const lowerUserContent = Effect.fnUntraced(function* (
-  part: UserMessage["content"][number],
+  part: LLMRequest["messages"][number]["content"][number],
   request: LLMRequest,
   adapter: ProviderAdapter,
 ) {
   if (part.type === "text") return { type: "input_text" as const, text: part.text }
-  return yield* lowerMedia(part, request, adapter)
+  if (part.type === "media") return yield* lowerMessageMedia(part, request, adapter)
+  return yield* ProviderShared.unsupportedContent(adapter.name, "user", ["text", "media"])
+})
+
+const lowerMessageMedia = Effect.fnUntraced(function* (part: MediaPart, request: LLMRequest, adapter: ProviderAdapter) {
+  const lowered = yield* lowerMedia(part, request, adapter, "message")
+  if (lowered.type === "input_video")
+    return yield* ProviderShared.invalidRequest(`${adapter.name} user messages do not support input_video`)
+  return lowered
 })
 
 // Tool results may carry structured text, images, and files. Keep media as provider-native
@@ -635,7 +569,16 @@ const lowerToolResultContentItem = Effect.fnUntraced(function* (
   adapter: ProviderAdapter,
 ) {
   if (item.type === "text") return { type: "input_text" as const, text: item.text }
-  return yield* lowerMedia(ProviderShared.toolFileMedia(item), request, adapter)
+  return yield* lowerMedia(ProviderShared.toolFileMedia(item), request, adapter, "tool-result")
+})
+
+const lowerHostedToolResultContentItem = Effect.fnUntraced(function* (
+  item: Content,
+  request: LLMRequest,
+  adapter: ProviderAdapter,
+) {
+  if (item.type === "text") return { type: "input_text" as const, text: item.text }
+  return yield* lowerMessageMedia(ProviderShared.toolFileMedia(item), request, adapter)
 })
 
 const lowerToolResultOutput = Effect.fnUntraced(function* (
@@ -653,18 +596,15 @@ const lowerToolResultOutput = Effect.fnUntraced(function* (
 
 const DEFAULT_EFFORT = "medium"
 
-export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, adapter: ProviderAdapter) {
+const lowerMessages = Effect.fnUntraced(function* (
+  request: LLMRequest,
+  adapter: ProviderAdapter,
+) {
   const input: OpenResponsesInputItem[] = []
   const providerMetadataKey = metadataKey(request.model)
-  const custom = OpenAIFreeform.tools(request)
-  const customTool = (part: ToolCallPart | ToolResultPart) =>
-    part.namespace === undefined ? custom.get(part.name) : undefined
 
   for (const message of request.messages) {
-    const rawMetadata =
-      message.role === "user" || message.role === "assistant"
-        ? message.providerMetadata?.[providerMetadataKey]
-        : undefined
+    const rawMetadata = message.providerMetadata?.[providerMetadataKey]
     const metadata = rawMetadata === undefined ? undefined : yield* decodeMessageMetadata(rawMetadata)
     if (message.role === "system") {
       const update = effortUpdate(message)
@@ -674,13 +614,6 @@ export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, a
         if (last !== undefined && "type" in last && last.type === "configuration_update") input.pop()
         input.push({ type: "configuration_update", reasoning: { effort: update.effort ?? DEFAULT_EFFORT } })
         continue
-      }
-      // Planning folds every marker on routes whose protocol has no `toolUpdates`, so only adapters with
-      // `lowerToolChanges` see one.
-      const tools = toolsUpdate(message)
-      if (tools && adapter.lowerToolChanges) {
-        input.push(...(yield* adapter.lowerToolChanges(tools)))
-        if (message.content.length === 0) continue
       }
       input.push({
         type: "message",
@@ -760,7 +693,7 @@ export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, a
         if (part.type === "tool-call") {
           flushText()
           if (part.providerExecuted === true) continue
-          input.push(lowerToolCall(part, providerMetadataKey, customTool(part)))
+          input.push(lowerToolCall(part, providerMetadataKey))
           continue
         }
         if (part.type === "tool-result" && part.providerExecuted === true) {
@@ -786,7 +719,7 @@ export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, a
           input.push({
             type: "message",
             role: "user",
-            content: yield* Effect.forEach(content, (item) => lowerToolResultContentItem(item, request, adapter)),
+            content: yield* Effect.forEach(content, (item) => lowerHostedToolResultContentItem(item, request, adapter)),
           })
           continue
         }
@@ -796,7 +729,7 @@ export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, a
           input.push({
             type: "message",
             role: "user",
-            content: [yield* lowerMedia(part, request, adapter)],
+            content: [yield* lowerMessageMedia(part, request, adapter)],
           })
           continue
         }
@@ -813,8 +746,10 @@ export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, a
     }
 
     for (const part of message.content) {
+      if (!ProviderShared.supportsContent(part, ["tool-result"]))
+        return yield* ProviderShared.unsupportedContent(adapter.name, "tool", ["tool-result"])
       input.push({
-        type: customTool(part) ? "custom_tool_call_output" : "function_call_output",
+        type: "function_call_output",
         call_id: part.id,
         output: yield* lowerToolResultOutput(part, request, adapter),
       })
@@ -824,28 +759,29 @@ export const lowerMessages = Effect.fnUntraced(function* (request: LLMRequest, a
   return input
 })
 
-// The system prompt leads `input` as a developer message: GPT-6.2 models never cache top-level `instructions`.
-export const lowerConversation = Effect.fnUntraced(function* (request: LLMRequest, adapter: ProviderAdapter) {
-  const system = ProviderShared.joinText(request.system)
+export const lowerConversation = Effect.fnUntraced(function* (
+  request: LLMRequest,
+  adapter: ProviderAdapter,
+) {
+  const instructions = ProviderShared.joinText(request.system)
   return {
     model: request.model.id,
-    input: [
-      ...(system ? [{ type: "message" as const, role: "developer" as const, content: system }] : []),
-      ...(yield* lowerMessages(request, adapter)),
-    ],
+    input: yield* lowerMessages(request, adapter),
+    ...(instructions ? { instructions } : {}),
   }
 })
 
 export const lowerGeneration = (request: LLMRequest, options = OpenResponsesOptions.resolve(request)) => {
+  const generation = request.generation
   const cacheKey = ProviderShared.promptCacheKey(request)
-  const parallelToolCalls = resolveParallelToolCalls(request, options)
+  const parallelToolCalls = resolveParallelToolCalls(request)
   return {
     stream: true as const,
-    max_output_tokens: request.maxTokens,
-    temperature: request.temperature,
-    top_p: request.topP,
-    presence_penalty: request.presencePenalty,
-    frequency_penalty: request.frequencyPenalty,
+    max_output_tokens: generation?.maxTokens,
+    temperature: generation?.temperature,
+    top_p: generation?.topP,
+    presence_penalty: generation?.presencePenalty,
+    frequency_penalty: generation?.frequencyPenalty,
     ...(options.store !== undefined ? { store: options.store } : {}),
     ...(options.metadata ? { metadata: options.metadata } : {}),
     ...(options.safetyIdentifier ? { safety_identifier: options.safetyIdentifier } : {}),
@@ -866,45 +802,38 @@ export const lowerGeneration = (request: LLMRequest, options = OpenResponsesOpti
   }
 }
 
-export const resolveParallelToolCalls = (request: LLMRequest, options = OpenResponsesOptions.resolve(request)) => {
-  const configured = options.parallelToolCalls
+export const resolveParallelToolCalls = (request: LLMRequest) => {
+  const configured = OpenResponsesOptions.resolve(request).parallelToolCalls
   if (configured !== undefined) return configured
   const disabled = request.toolChoice?.disableParallelToolUse
   return disabled === undefined ? undefined : !disabled
 }
 
-export const allowedToolChoice = (
-  options: OpenResponsesOptions.Resolved,
-  custom: ReadonlyMap<string, OpenAIFreeform.Custom>,
-) => {
-  const allowed = options.allowedTools
+export const allowedToolChoice = (request: LLMRequest) => {
+  const allowed = OpenResponsesOptions.resolve(request).allowedTools
   if (!allowed) return undefined
   return {
     type: "allowed_tools" as const,
     mode: allowed.mode,
-    tools: allowed.toolNames.map((name) => namedTool(name, custom)),
+    tools: allowed.toolNames.map((name) => ({ type: "function" as const, name })),
   }
 }
 
-/** Expects tool namespaces already flattened, as `protocol.body.from` passes it; otherwise run `ProviderShared.flattenRequest` first. */
 export const fromRequestWithAdapter = Effect.fn("OpenResponses.fromRequestWithAdapter")(function* (
   request: LLMRequest,
   adapter: ProviderAdapter,
 ) {
-  const definitions = ProviderShared.flattenTools(request.tools)
-  const options = OpenResponsesOptions.resolve(request)
-  const custom = OpenAIFreeform.tools(request)
+  const projected = ProviderShared.flattenToolRequest(request)
   return {
-    ...(yield* lowerConversation(request, adapter)),
-    ...lowerGeneration(request, options),
-    tools: definitions.length === 0 ? undefined : yield* lowerTools(definitions, adapter, custom),
+    ...(yield* lowerConversation(projected.request, adapter)),
+    ...lowerGeneration(request),
+    tools: projected.tools.length === 0 ? undefined : yield* lowerTools(projected.tools, adapter),
     tool_choice:
-      allowedToolChoice(options, custom) ??
-      (request.toolChoice ? yield* lowerToolChoice(adapter.name, request.toolChoice, custom) : undefined),
+      allowedToolChoice(request) ??
+      (request.toolChoice ? yield* lowerToolChoice(adapter.name, request.toolChoice) : undefined),
   }
 })
 
-/** Expects tool namespaces already flattened, as `protocol.body.from` passes it; otherwise run `ProviderShared.flattenRequest` first. */
 export const fromRequest = (request: LLMRequest) => fromRequestWithAdapter(request, BASE_ADAPTER)
 
 // =============================================================================
@@ -914,11 +843,7 @@ export const fromRequest = (request: LLMRequest) => fromRequestWithAdapter(reque
 // cached-read and cache-write subsets, and `output_tokens` (inclusive total)
 // with a `reasoning_tokens` subset. Pass the totals through and derive the
 // non-cached breakdown.
-export const mapUsage = (
-  usage: OpenResponsesUsage | null | undefined,
-  providerMetadataKey: string,
-  ...frames: ReadonlyArray<unknown>
-) => {
+export const mapUsage = (usage: OpenResponsesUsage | null | undefined, providerMetadataKey: string) => {
   if (!usage) return undefined
   const cached = usage.input_tokens_details?.cached_tokens
   const cacheWrite = usage.input_tokens_details?.cache_write_tokens
@@ -932,39 +857,8 @@ export const mapUsage = (
     cacheWriteInputTokens: cacheWrite,
     reasoningTokens: reasoning,
     totalTokens: ProviderShared.totalTokens(usage.input_tokens, usage.output_tokens, usage.total_tokens),
-    ...ProviderShared.reportedBilling(usage, ...frames),
     providerMetadata: { [providerMetadataKey]: usage },
   })
-}
-
-// GitHub Copilot lists the filters that ran; the blocking one names its rule in `content_filter_raw`.
-const decodeContentFilters = Schema.decodeUnknownOption(
-  Schema.Array(
-    Schema.Struct({
-      source_type: Schema.optional(Schema.String),
-      blocked: Schema.optional(Schema.Boolean),
-      content_filter_raw: Schema.optional(
-        Schema.Array(
-          Schema.Struct({
-            action: Schema.optional(Schema.String),
-            label: Schema.optional(Schema.String),
-            result: Schema.optional(Schema.Unknown),
-          }),
-        ),
-      ),
-      content_filter_results: Schema.optional(Schema.Unknown),
-    }),
-  ),
-)
-
-const contentFilterCategory = (raw: unknown) => {
-  const blocked = Option.getOrElse(decodeContentFilters(raw), () => []).filter((filter) => filter.blocked)
-  const filter = blocked.find((item) => item.source_type === "completion") ?? blocked[0]
-  if (!filter) return undefined
-  return (
-    filter.content_filter_raw?.find((rule) => rule.action === "BLOCK" && rule.result === true)?.label ??
-    ProviderShared.contentFilterCategory(filter.content_filter_results)
-  )
 }
 
 const mapFinishReason = (event: Event, hasFunctionCall: boolean): FinishReason => {
@@ -1035,13 +929,11 @@ const ITEM_ID_PREFIX: Readonly<Record<string, string>> = {
   message: "msg",
   reasoning: "rs",
   function_call: "fc",
-  custom_tool_call: "ctc",
   compaction: "cmp",
 }
 
-// An item adopts the id already open in its output slot, since GitHub Copilot
-// sends a different id on every event, including the item's own done event.
-// Otherwise it keeps its id or gets a locally minted one.
+// An item without an id adopts the id already open in its output slot,
+// otherwise it gets a locally minted one.
 const resolveItem = (
   state: Pick<ParserState, "outputItems">,
   item: StreamItem,
@@ -1049,8 +941,8 @@ const resolveItem = (
 ): OutputItem => ({
   ...item,
   id:
-    (index === undefined ? undefined : state.outputItems[index]) ??
     item.id ??
+    (index === undefined ? undefined : state.outputItems[index]) ??
     `${ITEM_ID_PREFIX[item.type] ?? "item"}_${crypto.randomUUID().replaceAll("-", "")}`,
 })
 
@@ -1129,7 +1021,7 @@ export const onReasoningDelta = (state: ParserState, event: Event, itemID: strin
 // as a single delta unless that summary index already streamed one.
 export const onReasoningDone = (state: ParserState, event: Event, itemID: string): StepResult => {
   const item = state.reasoningItems[itemID]
-  if (!item || event.text === undefined) return [state, NO_EVENTS]
+  if (!item || typeof event.text !== "string") return [state, NO_EVENTS]
   const index = event.summary_index ?? 0
   if (item.deltaIndexes.has(index)) return [state, NO_EVENTS]
   return onReasoningDelta(state, { ...event, delta: event.text }, itemID)
@@ -1197,24 +1089,23 @@ const onOutputItemAdded = (state: ParserState, event: NormalizedEvent): StepResu
       events,
     ]
   }
-  if ((item.type !== "function_call" && item.type !== "custom_tool_call") || !item.call_id) return [state, NO_EVENTS]
+  if (item.type !== "function_call" || !item.call_id) return [state, NO_EVENTS]
   if (state.tools[item.id] !== undefined) return [state, NO_EVENTS]
-  const custom = item.type === "custom_tool_call"
-  const metadata = providerMetadata(state, OpenAIFreeform.metadata(item.id, custom))
+  const metadata = providerMetadata(state, { itemId: item.id })
   const events: LLMEvent[] = []
   const lifecycle = Lifecycle.stepStart(state.lifecycle, events)
-  const tools = ToolStream.start(state.tools, item.id, {
-    id: item.call_id,
-    name: item.name ?? "",
-    namespace: item.namespace,
-    input: custom ? "" : (item.arguments ?? ""),
-    providerMetadata: metadata,
-  })
-  const opened = custom
-    ? ToolStream.append(tools, item.id, OpenAIFreeform.streamStart(state.custom.get(item.name ?? ""), rawInput(item)))
-    : undefined
   return [
-    { ...state, lifecycle, tools: opened?.tools ?? tools },
+    {
+      ...state,
+      lifecycle,
+      tools: ToolStream.start(state.tools, item.id, {
+        id: item.call_id,
+        name: item.name ?? "",
+        namespace: item.namespace,
+        input: item.arguments ?? "",
+        providerMetadata: metadata,
+      }),
+    },
     [
       ...events,
       LLMEvent.toolInputStart({
@@ -1223,12 +1114,9 @@ const onOutputItemAdded = (state: ParserState, event: NormalizedEvent): StepResu
         namespace: item.namespace,
         providerMetadata: metadata,
       }),
-      ...(opened?.events ?? []),
     ],
   ]
 }
-
-const rawInput = (item: OutputItem) => (typeof item.input === "string" ? item.input : "")
 
 const onReasoningSummaryPartAdded = (state: ParserState, event: Event): StepResult => {
   if (event.item_id === undefined || event.summary_index === undefined) return [state, NO_EVENTS]
@@ -1258,7 +1146,10 @@ const onReasoningSummaryPartDone = (state: ParserState, event: Event): StepResul
   ]
 }
 
-const onFunctionCallArgumentsDelta = Effect.fnUntraced(function* (state: ParserState, event: Event) {
+const onFunctionCallArgumentsDelta = Effect.fnUntraced(function* (
+  state: ParserState,
+  event: Event,
+) {
   if (event.item_id === undefined) return [state, NO_EVENTS] satisfies StepResult
   const tool = state.tools[event.item_id]
   if (!tool) return [state, NO_EVENTS] satisfies StepResult
@@ -1286,7 +1177,10 @@ const onFunctionCallArgumentsDelta = Effect.fnUntraced(function* (state: ParserS
   return [{ ...state, lifecycle, tools: result.tools }, events] satisfies StepResult
 })
 
-const onOutputItemDone = Effect.fnUntraced(function* (state: ParserState, item: NormalizedEvent["item"]) {
+const onOutputItemDone = Effect.fnUntraced(function* (
+  state: ParserState,
+  item: NormalizedEvent["item"],
+) {
   if (!item) return [state, NO_EVENTS] satisfies StepResult
 
   if (item.type === "compaction") {
@@ -1333,25 +1227,24 @@ const onOutputItemDone = Effect.fnUntraced(function* (state: ParserState, item: 
     ] satisfies StepResult
   }
 
-  if (item.type === "function_call" || item.type === "custom_tool_call") {
+  if (item.type === "function_call") {
     if (!item.call_id || !item.name) return [state, NO_EVENTS] satisfies StepResult
-    const custom = item.type === "custom_tool_call"
-    const metadata = providerMetadata(state, OpenAIFreeform.metadata(item.id, custom))
-    const final = { custom: state.custom.get(item.name), raw: rawInput(item) }
-    const input = custom ? OpenAIFreeform.fromRaw(final.custom, final.raw) : item.arguments
+    const metadata = providerMetadata(state, { itemId: item.id })
     const registered = state.tools[item.id] !== undefined
-    const closed = custom ? OpenAIFreeform.close(state.tools, [item.id], final) : undefined
     const tools = registered
-      ? (closed?.tools ?? state.tools)
+      ? state.tools
       : ToolStream.start(state.tools, item.id, {
           id: item.call_id,
           name: item.name,
           namespace: item.namespace,
           providerMetadata: metadata,
         })
-    const result = yield* ToolStream.finish(state.id, tools, item.id, input)
+    const result =
+      item.arguments === undefined
+        ? yield* ToolStream.finish(state.id, tools, item.id)
+        : yield* ToolStream.finishWithInput(state.id, tools, item.id, item.arguments)
     const events: LLMEvent[] = []
-    const finished = [...(closed?.events ?? []), ...(result.events ?? [])]
+    const finished = result.events ?? []
     // A done-only call never streamed a start event, so open its lifecycle here.
     const resultEvents =
       registered || finished.length === 0
@@ -1433,8 +1326,7 @@ const onResponseFinish = Effect.fnUntraced(function* (state: ParserState, event:
           "Cannot recover a compaction checkpoint after output has been emitted",
         )
       const recoverable =
-        item.type === "compaction" ||
-        ((item.type === "function_call" || item.type === "custom_tool_call") && current.tools[item.id] !== undefined)
+        item.type === "compaction" || (item.type === "function_call" && current.tools[item.id] !== undefined)
       if (!recoverable) continue
       const [next, emitted] = yield* onOutputItemDone(current, item)
       current = next
@@ -1451,15 +1343,12 @@ const onResponseFinish = Effect.fnUntraced(function* (state: ParserState, event:
     }
     events.push(...pending.events)
   }
-  const normalized = mapFinishReason(event, current.hasFunctionCall)
   const lifecycle = Lifecycle.finish(current.lifecycle, events, {
     reason: {
-      normalized,
+      normalized: mapFinishReason(event, current.hasFunctionCall),
       raw: event.response?.incomplete_details?.reason,
-      ...(normalized === "content-filter" ? { category: contentFilterCategory(event.response?.content_filters) } : {}),
     },
-    // Copilot reports its billing on the terminal event, beside `response`.
-    usage: mapUsage(event.response?.usage, current.providerMetadataKey, event, event.response),
+    usage: mapUsage(event.response?.usage, current.providerMetadataKey),
     providerMetadata:
       event.response?.id || event.response?.service_tier
         ? providerMetadata(current, {
@@ -1565,14 +1454,6 @@ export const step = (state: ParserState, event: NormalizedEvent) => {
     return event.item_id !== undefined
       ? onFunctionCallArgumentsDelta(state, event)
       : ProviderShared.eventError(state.id, `${event.type} is missing item_id`)
-  if (event.type === "response.custom_tool_call_input.delta")
-    return event.item_id !== undefined
-      ? onFunctionCallArgumentsDelta(state, {
-          ...event,
-          type: "response.function_call_arguments.delta",
-          delta: OpenAIFreeform.streamDelta(event.delta ?? ""),
-        })
-      : ProviderShared.eventError(state.id, `${event.type} is missing item_id`)
   if (event.type === "response.output_item.done") return onOutputItemDone(state, event.item)
   if (event.type === "response.completed" || event.type === "response.incomplete") return onResponseFinish(state, event)
   if (event.type === "response.failed") return providerFailure(event, `${state.name} response failed`)
@@ -1595,7 +1476,6 @@ export const initial = (request: LLMRequest, adapter: ProviderAdapter = BASE_ADA
   providerMetadataKey: metadataKey(request.model),
   hasFunctionCall: false,
   tools: ToolStream.empty<string>(),
-  custom: OpenAIFreeform.tools(request),
   lifecycle: Lifecycle.initial(),
   outputItems: {},
   message: undefined,

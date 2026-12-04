@@ -1,75 +1,78 @@
-import { Badge, type BadgeProps } from "./badge"
-
-type Args = Pick<BadgeProps, "appearance" | "variant"> & { children: string; highContrast: boolean }
+// @ts-nocheck
+import { Badge } from "./badge"
 
 const docs = `### Overview
-Small inline label for metadata and status chips alongside headings or lists. Give it meaningful text as well as a color.
+Small label tag for metadata and status chips.
 
-### API and states
-Badge accepts native span props. Compact (16px) uses tabular numeric text; standard (18px) is roomier.
-Choose neutral, accent, subtle (borderless, for counts), or danger. The data-high-contrast attribute strengthens the compact neutral border.
+Use alongside headings or lists for quick metadata.
 
-### Theming
-Uses data-component="tag".`
+### API
+- Accepts standard span props.
+- Optional: \`appearance\` is \`compact\` (default) or \`standard\`.
+- Optional: \`variant\` is \`neutral\` (default), \`accent\`, or \`subtle\` (borderless, for counts).
+- Optional: \`data-high-contrast\` attribute for stronger border contrast.
 
-function Preview(args: Args) {
-  return (
-    <Badge appearance={args.appearance} variant={args.variant} data-high-contrast={args.highContrast ? "" : undefined}>
-      {args.children}
-    </Badge>
-  )
-}
+### Variants and states
+- Compact and standard appearances; neutral and accent variants.
+- Optional high-contrast border style.
+
+### Behavior
+- Inline element with fixed 16px height and tabular numeric text.
+
+### Accessibility
+- Ensure text conveys meaning; avoid color-only distinction.
+
+### Theming/tokens
+- Uses \`data-component="tag"\`.
+
+`
 
 export default {
   title: "UI/Badge",
   id: "ui-badge",
   component: Badge,
   tags: ["autodocs"],
-  parameters: { docs: { description: { component: docs } } },
-  args: { children: "Label", appearance: "compact", variant: "neutral", highContrast: false } satisfies Args,
-  argTypes: {
-    appearance: { control: "select", options: ["compact", "standard"] satisfies BadgeProps["appearance"][] },
-    variant: {
-      control: "select",
-      options: ["neutral", "accent", "subtle", "danger"] satisfies BadgeProps["variant"][],
+  parameters: {
+    docs: {
+      description: {
+        component: docs,
+      },
     },
   },
-  render: Preview,
+  args: {
+    children: "Label",
+  },
 }
 
 export const Basic = {}
 
 export const Appearances = {
-  render: (args: Args) => (
-    <div class="flex items-center gap-2">
-      <Preview {...args} appearance="standard">
-        Standard
-      </Preview>
-      <Preview {...args} appearance="compact">
-        Compact
-      </Preview>
+  render: () => (
+    <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+      <Badge appearance="standard">Standard</Badge>
+      <Badge appearance="compact">Compact</Badge>
     </div>
   ),
 }
 
 export const Subtle = {
-  args: { variant: "subtle", children: "12" },
-  render: (args: Args) => (
-    <div class="flex items-center gap-2">
-      <Preview {...args}>1</Preview>
-      <Preview {...args} />
+  render: () => (
+    <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+      <Badge variant="subtle">1</Badge>
+      <Badge variant="subtle">12</Badge>
     </div>
   ),
 }
 
 export const HighContrast = {
-  args: { highContrast: true },
-  render: (args: Args) => (
-    <div class="flex items-center gap-2">
-      <Preview {...args} highContrast={false} />
-      <Preview {...args} />
+  render: () => (
+    <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+      <Badge>Label</Badge>
+      <Badge data-high-contrast>Label</Badge>
     </div>
   ),
 }
 
-export const Accent = { args: { variant: "accent", children: "New" } }
+export const Accent = {
+  render: () => <Badge variant="accent">New</Badge>,
+}

@@ -59,8 +59,7 @@ function userBody(raw: string, mono: boolean): RunEntryBody {
   return textBody(`${lead}${mono ? ">" : "›"} ${body}`)
 }
 
-// Rendered reasoning is native Markdown, as answers are; source reasoning is highlighted Markdown source.
-function reasoningBody(raw: string, mono: boolean, rendered: boolean): RunEntryBody {
+function reasoningBody(raw: string, mono: boolean): RunEntryBody {
   const clean = raw.replace(/\[REDACTED\]/g, "")
   if (!clean) {
     return RUN_ENTRY_NONE
@@ -69,13 +68,12 @@ function reasoningBody(raw: string, mono: boolean, rendered: boolean): RunEntryB
   const lead = clean.match(/^\n+/)?.[0] ?? ""
   const body = lead ? clean.slice(lead.length) : clean
   const mark = "Thinking:"
-  const styled = (content: string) => (rendered ? markdownBody(content) : codeBody(content, "markdown"))
   if (body.startsWith(mark)) {
     if (mono) return textBody(`${lead}${mark} ${body.slice(mark.length).trimStart()}`)
-    return styled(`${lead}_Thinking:_ ${body.slice(mark.length).trimStart()}`)
+    return codeBody(`${lead}_Thinking:_ ${body.slice(mark.length).trimStart()}`, "markdown")
   }
 
-  return mono ? textBody(clean) : styled(clean)
+  return mono ? textBody(clean) : codeBody(clean, "markdown")
 }
 
 function systemBody(raw: string, phase: StreamCommit["phase"]): RunEntryBody {
@@ -235,7 +233,7 @@ export function entryBody(commit: StreamCommit, options?: ScrollbackOptions): Ru
       return commit.interrupted ? textBody("reasoning interrupted") : RUN_ENTRY_NONE
     }
 
-    return reasoningBody(raw, mono, options?.markdown !== "source")
+    return reasoningBody(raw, mono)
   }
 
   const body = systemBody(raw, commit.phase)

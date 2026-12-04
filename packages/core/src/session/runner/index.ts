@@ -1,7 +1,7 @@
 export * as SessionRunner from "./index.js"
 
 import type { FileSystem } from "../../filesystem.js"
-import type { AIError } from "@opencode/ai/effect"
+import type { AIError } from "@opencode/ai"
 import { Context, Data, Effect } from "effect"
 import { SessionSchema } from "../schema.js"
 import type { Promotable } from "../inbox.js"
@@ -22,8 +22,8 @@ export type Continuation = { readonly step: number }
 
 export type DrainResult = Data.TaggedEnum<{
   Complete: {}
-  Moved: { readonly continuation?: Continuation; readonly stepped?: true }
-  Reloaded: { readonly force: boolean; readonly continuation?: Continuation; readonly stepped?: true }
+  Moved: { readonly continuation?: Continuation }
+  Reloaded: { readonly force: boolean; readonly continuation?: Continuation }
 }>
 export const DrainResult = Data.taggedEnum<DrainResult>()
 
@@ -36,10 +36,6 @@ export interface Interface {
     readonly continuation?: Continuation
     /** "steer" settles the active intent without promoting queued next-turn work. */
     readonly promotable?: Promotable
-    /** The previous drain ran a step before handing off, so reaching idle still runs the idle hook. */
-    readonly stepped?: boolean
-    /** Why the execution is being interrupted, once it is: `"user"` when someone stopped it. */
-    readonly interruption?: () => "user" | "shutdown" | undefined
   }) => Effect.Effect<DrainResult, RunError>
 }
 

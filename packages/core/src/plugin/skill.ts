@@ -30,7 +30,7 @@ export const Plugin = define({
           id: Skill.ID.make("opencode"),
           name: Skill.Name.make("OpenCode"),
           description: OpencodeDescription,
-          path: AbsolutePath.make("skill://opencode/SKILL.md"),
+          path: AbsolutePath.make("/builtin/opencode.md"),
           content: OpencodeContent,
         }),
       )
@@ -39,7 +39,7 @@ export const Plugin = define({
           id: Skill.ID.make("report"),
           name: Skill.Name.make("Report"),
           description: REPORT_DESCRIPTION,
-          path: AbsolutePath.make("skill://report/SKILL.md"),
+          path: AbsolutePath.make("/builtin/report.md"),
           content: reportContent,
         }),
       )

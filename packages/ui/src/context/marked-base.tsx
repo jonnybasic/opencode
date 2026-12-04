@@ -5,12 +5,8 @@ export function createMarkdownBase() {
     renderer: {
       link({ href, title, tokens }) {
         const titleAttr = title ? ` title="${title}"` : ""
-        const text = this.parser.parseInline(tokens)
 
-        // A fragment link points within the document, so it stays in the page.
-        if (href.startsWith("#")) return `<a href="${href}"${titleAttr}>${text}</a>`
-
-        return `<a href="${href}"${titleAttr} class="external-link" target="_blank" rel="noopener noreferrer">${text}</a>`
+        return `<a href="${href}"${titleAttr} class="external-link" target="_blank" rel="noopener noreferrer">${this.parser.parseInline(tokens)}</a>`
       },
     },
   })
@@ -56,12 +52,12 @@ export function parseSmallMarkdown(text: string) {
   }
 
   const tokens = parser.lexer(text)
-  let worker = false
+  let code = false
   parser.walkTokens(tokens, (token) => {
-    if (token.type === "code" || token.type === "checkbox") worker = true
+    if (token.type === "code") code = true
   })
 
-  if (worker) return
+  if (code) return
 
   return parser.parser(tokens)
 }

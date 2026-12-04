@@ -1,20 +1,24 @@
 import { describe, expect, test, vi } from "bun:test"
-import { createScrollPersistence, type SessionScroll } from "./scroll"
+import { createScrollPersistence } from "./scroll"
 
 describe("createScrollPersistence", () => {
   test("debounces persisted scroll writes", () => {
     vi.useFakeTimers()
 
     try {
-      const snapshot = new Map<string, Record<string, SessionScroll>>([["session", { review: { x: 0, y: 0 } }]])
+      const snapshot = {
+        session: {
+          review: { x: 0, y: 0 },
+        },
+      } as Record<string, Record<string, { x: number; y: number }>>
 
-      const writes: Array<Record<string, SessionScroll>> = []
+      const writes: Array<Record<string, { x: number; y: number }>> = []
 
       const scroll = createScrollPersistence({
         debounceMs: 10,
-        getSnapshot: (sessionKey) => snapshot.get(sessionKey),
+        getSnapshot: (sessionKey) => snapshot[sessionKey],
         onFlush: (sessionKey, next) => {
-          snapshot.set(sessionKey, next)
+          snapshot[sessionKey] = next
           writes.push(next)
         },
       })
@@ -41,41 +45,21 @@ describe("createScrollPersistence", () => {
     }
   })
 
-  test("disposing writes the last position instead of dropping its pending debounce", () => {
-    vi.useFakeTimers()
-
-    try {
-      const writes: Array<[string, Record<string, SessionScroll>]> = []
-
-      const scroll = createScrollPersistence({
-        debounceMs: 250,
-        getSnapshot: () => undefined,
-        onFlush: (sessionKey, next) => writes.push([sessionKey, next]),
-      })
-
-      scroll.setScroll("session", "review", { x: 0, y: 120 })
-      scroll.dispose()
-      vi.advanceTimersByTime(250)
-      scroll.setScroll("session", "review", { x: 0, y: 240 })
-      vi.advanceTimersByTime(250)
-
-      expect(writes).toEqual([["session", { review: { x: 0, y: 120 } }]])
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
   test("reseeds empty cache after persisted snapshot loads", () => {
-    const snapshot = new Map<string, Record<string, SessionScroll>>([["session", {}]])
+    const snapshot = {
+      session: {},
+    } as Record<string, Record<string, { x: number; y: number }>>
 
     const scroll = createScrollPersistence({
-      getSnapshot: (sessionKey) => snapshot.get(sessionKey),
+      getSnapshot: (sessionKey) => snapshot[sessionKey],
       onFlush: () => {},
     })
 
     expect(scroll.scroll("session", "review")).toBeUndefined()
 
-    snapshot.set("session", { review: { x: 12, y: 34 } })
+    snapshot.session = {
+      review: { x: 12, y: 34 },
+    }
 
     expect(scroll.scroll("session", "review")).toEqual({ x: 12, y: 34 })
     scroll.dispose()

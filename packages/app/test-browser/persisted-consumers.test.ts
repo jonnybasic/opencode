@@ -25,12 +25,11 @@ test("persisted model selection hydrates, updates and serializes the schema shap
       )
 
       expect(state.session.session1?.agent).toBe("plan")
-      const choice = { providerID: "provider", modelID: "model", variant: { type: "default" as const } }
-      setState("session", "session1", { agent: "build", choice })
+      setState("session", "session1", { agent: "build", variant: null })
       expect(state.session.session1?.agent).toBe("build")
       flushPersisted()
       expect(JSON.parse(localStorage.getItem(key) ?? "null")).toEqual({
-        session: { session1: { agent: "build", choice } },
+        session: { session1: { agent: "build", variant: null } },
       })
     } finally {
       dispose()

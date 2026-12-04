@@ -3,9 +3,9 @@ import { useDialog } from "@opencode/ui/context/dialog"
 import { onMount } from "solid-js"
 import { DialogChatGPTUsageLimit } from "./chatgpt-usage-limit"
 
-function UsageLimitStory(props: { workspace?: boolean }) {
+function UsageLimitStory() {
   const dialog = useDialog()
-  const open = () => dialog.show(() => <DialogChatGPTUsageLimit workspace={props.workspace} />)
+  const open = () => dialog.show(() => <DialogChatGPTUsageLimit />)
   onMount(open)
 
   return (
@@ -16,10 +16,8 @@ function UsageLimitStory(props: { workspace?: boolean }) {
 }
 
 export default {
-  title: "App/Dialogs/ChatGPT usage limit",
+  title: "App/Dialogs/Connect Provider",
   id: "app-dialog-chatgpt-usage-limit",
 }
 
 export const ChatGPTUsageLimit = { render: () => <UsageLimitStory /> }
-
-export const ChatGPTWorkspaceUsageLimit = { render: () => <UsageLimitStory workspace /> }

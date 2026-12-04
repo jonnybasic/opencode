@@ -1,26 +1,19 @@
 import { Effect, Schema } from "effect"
 import { Protocol } from "../route/protocol.js"
-import {
-  AIError,
-  LLMEvent,
-  type LanguageModelCompatibility,
-  type LLMRequest,
-  type Capabilities,
-} from "../schema/index.js"
+import { AIError, LLMEvent, type LanguageModelCompatibility, type LLMRequest } from "../schema/index.js"
 import { classifyProviderFailure } from "../provider-error.js"
 import { OpenAIChat } from "./openai-chat.js"
 import { JsonObject, optionalArray, optionalNull, ProviderShared } from "./shared.js"
 import { cacheControl } from "./utils/cache.js"
-import { OpenResponsesOptions } from "./utils/open-responses-options.js"
 
 // ---------------------------------------------------------------------------
 // Public options and request body
 // ---------------------------------------------------------------------------
 
-export type ReasoningEffort = OpenResponsesOptions.ReasoningEffort
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | (string & {})
 
 const Parameters = Schema.Struct({
-  enableWebSearch: Schema.optional(ProviderShared.knownString<"off" | "on" | "auto">()),
+  enableWebSearch: Schema.optional(Schema.String),
   enableWebScraping: Schema.optional(Schema.Boolean),
   enableWebCitations: Schema.optional(Schema.Boolean),
   enableXSearch: Schema.optional(Schema.Boolean),
@@ -33,17 +26,43 @@ const Parameters = Schema.Struct({
 })
 
 const Reasoning = Schema.Struct({
-  effort: Schema.optional(OpenResponsesOptions.ReasoningEffort),
+  effort: Schema.optional(Schema.String),
   enabled: Schema.optional(Schema.Boolean),
-  summary: Schema.optional(ProviderShared.knownString<"auto" | "concise" | "detailed">()),
+  summary: Schema.optional(Schema.String),
 })
 
+export type OptionsInput = {
+  readonly reasoningEffort?: ReasoningEffort
+  readonly reasoning?: {
+    readonly effort?: ReasoningEffort
+    readonly enabled?: boolean
+    readonly summary?: "auto" | "concise" | "detailed" | (string & {})
+  }
+  readonly veniceParameters?: Omit<typeof Parameters.Type, "enableWebSearch"> & {
+    readonly enableWebSearch?: "off" | "on" | "auto" | (string & {})
+  }
+  readonly promptCacheKey?: string
+  readonly promptCacheRetention?: "default" | "extended" | "24h" | (string & {})
+  readonly parallelToolCalls?: boolean
+  readonly maxCompletionTokens?: number
+  readonly maxTokens?: number
+  readonly minP?: number
+  readonly repetitionPenalty?: number
+  readonly stopTokenIds?: readonly number[]
+  readonly logprobs?: boolean
+  readonly topLogprobs?: number
+  readonly maxTemp?: number
+  readonly minTemp?: number
+  readonly responseFormat?: Readonly<Record<string, unknown>>
+  readonly user?: string
+}
+
 const Options = Schema.Struct({
-  reasoningEffort: Schema.optional(OpenResponsesOptions.ReasoningEffort),
+  reasoningEffort: Schema.optional(Schema.String),
   reasoning: Schema.optional(Reasoning),
   veniceParameters: Schema.optional(Parameters),
   promptCacheKey: Schema.optional(Schema.String),
-  promptCacheRetention: Schema.optional(ProviderShared.knownString<"default" | "extended" | "24h">()),
+  promptCacheRetention: Schema.optional(Schema.String),
   parallelToolCalls: Schema.optional(Schema.Boolean),
   maxCompletionTokens: Schema.optional(Schema.Number),
   maxTokens: Schema.optional(Schema.Number),
@@ -57,7 +76,6 @@ const Options = Schema.Struct({
   responseFormat: Schema.optional(JsonObject),
   user: Schema.optional(Schema.String),
 })
-export type OptionsInput = typeof Options.Type
 
 const ToolCall = Schema.Struct({
   ...OpenAIChat.OpenAIChatAssistantToolCall.fields,
@@ -66,10 +84,10 @@ const ToolCall = Schema.Struct({
 const Assistant = Schema.StructWithRest(
   Schema.Struct({
     ...OpenAIChat.OpenAIChatMessage.cases.assistant.schema.fields,
-    tool_calls: optionalArray(Schema.Union([ToolCall, OpenAIChat.OpenAIChatAssistantCustomToolCall])),
+    tool_calls: optionalArray(ToolCall),
     thought_signature: Schema.optional(Schema.String),
   }),
-  [JsonObject],
+  [Schema.Record(Schema.String, Schema.Unknown)],
 )
 const Messages = Schema.Array(
   Schema.Union([
@@ -112,11 +130,11 @@ const Delta = Schema.StructWithRest(
     tool_calls: optionalNull(Schema.Array(ToolDelta)),
     thought_signature: optionalNull(Schema.String),
   }),
-  [JsonObject],
+  [Schema.Record(Schema.String, Schema.Unknown)],
 )
 const Choice = Schema.StructWithRest(
   Schema.Struct({ ...OpenAIChat.OpenAIChatChoice.schema.fields, delta: optionalNull(Delta) }),
-  [JsonObject],
+  [Schema.Record(Schema.String, Schema.Unknown)],
 )
 const Usage = Schema.StructWithRest(
   Schema.Struct({
@@ -128,11 +146,11 @@ const Usage = Schema.StructWithRest(
           cache_write_tokens: optionalNull(Schema.Number),
           cache_creation_input_tokens: optionalNull(Schema.Number),
         }),
-        [JsonObject],
+        [Schema.Record(Schema.String, Schema.Unknown)],
       ),
     ),
   }),
-  [JsonObject],
+  [Schema.Record(Schema.String, Schema.Unknown)],
 )
 const Event = Schema.StructWithRest(
   Schema.Struct({
@@ -147,7 +165,7 @@ const Event = Schema.StructWithRest(
       }),
     ),
   }),
-  [JsonObject],
+  [Schema.Record(Schema.String, Schema.Unknown)],
 )
 
 interface State {
@@ -194,7 +212,7 @@ const fromRequest = Effect.fn("VeniceChat.fromRequest")(function* (request: LLMR
   })
   return {
     ...body,
-    max_completion_tokens: options.maxCompletionTokens ?? options.maxTokens ?? request.maxTokens,
+    max_completion_tokens: options.maxCompletionTokens ?? options.maxTokens ?? request.generation?.maxTokens,
     reasoning_effort: undefined,
     reasoning:
       options.reasoningEffort === undefined
@@ -209,10 +227,10 @@ const fromRequest = Effect.fn("VeniceChat.fromRequest")(function* (request: LLMR
         .filter(([, value]) => value !== undefined)
         .map(([key, value]) => [key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), value]),
     ),
-    prompt_cache_retention: options.promptCacheRetention ?? body.prompt_cache_retention,
+    prompt_cache_retention: options.promptCacheRetention,
     parallel_tool_calls: options.parallelToolCalls,
     min_p: options.minP,
-    top_k: request.topK,
+    top_k: request.generation?.topK,
     repetition_penalty: options.repetitionPenalty,
     stop_token_ids: options.stopTokenIds,
     logprobs: options.logprobs,
@@ -331,9 +349,8 @@ const onHalt = Effect.fn("VeniceChat.onHalt")(function* (state: State) {
 
 export const compatibility = {
   maxTokensField: "max_completion_tokens",
+  supportsPromptCacheKey: true,
 } satisfies LanguageModelCompatibility
-
-export const capabilities = { promptCacheKey: true } satisfies Capabilities
 
 export const protocol = Protocol.make({
   id: "venice-chat",

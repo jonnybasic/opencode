@@ -1,20 +1,9 @@
 import { Auth } from "../route/auth.js"
-import { AuthOptions, type AtLeastOne, type ProviderAuthOption } from "../route/auth-options.js"
-import type { Route, CompactionOperations } from "../route/client.js"
+import { type AtLeastOne, type ProviderAuthOption } from "../route/auth-options.js"
+import type { Route, RouteDefaultsInput, CompactionOperations } from "../route/client.js"
 import { Endpoint } from "../route/endpoint.js"
 import type { ProviderPackage } from "../provider-package.js"
-import { MediaRoute } from "../route/media.js"
-import {
-  mergeTransport,
-  ProviderConfigurationError,
-  ProviderID,
-  type ModelID,
-  type ProviderOptions,
-  type RequestOptions,
-} from "../schema/index.js"
-import { AnthropicMessages } from "../protocols/anthropic-messages.js"
-import { OpenAIImages } from "../protocols/openai-images.js"
-import { OpenAIEmbeddings } from "../protocols/openai-embeddings.js"
+import { ProviderConfigurationError, ProviderID, type ModelID } from "../schema/index.js"
 import * as OpenAIChat from "../protocols/openai-chat.js"
 import * as OpenAIResponses from "../protocols/openai-responses.js"
 import { withOpenAIOptions, type OpenAIProviderOptionsInput } from "./openai-options.js"
@@ -27,25 +16,24 @@ const RESPONSES_WEBSOCKET_ROTATE_AFTER_MS = 55 * 60 * 1000
 // (helper builds the URL) or `baseURL` directly.
 type AzureURL = AtLeastOne<{ readonly resourceName: string; readonly baseURL: string }>
 
-export type Config = AzureURL &
-  RequestOptions &
+export type LanguageModelOptions = AzureURL &
+  RouteDefaultsInput &
   ProviderAuthOption<"optional"> & {
     readonly apiVersion?: string
     readonly queryParams?: Record<string, string>
     readonly useDeploymentBasedUrls?: boolean
-    readonly providerOptions?: OpenAIProviderOptionsInput | AnthropicMessages.ProviderOptionsInput
+    readonly providerOptions?: OpenAIProviderOptionsInput
   }
+export type Config = LanguageModelOptions
 
-export type Settings<Options = OpenAIProviderOptionsInput> = ProviderPackage.Settings &
-  Options &
+export type Settings = ProviderPackage.Settings &
+  OpenAIProviderOptionsInput &
   AzureURL & {
-    readonly apiKey?: string | false
+    readonly apiKey?: string
     readonly apiVersion?: string
     readonly queryParams?: Readonly<Record<string, string>>
     readonly useDeploymentBasedUrls?: boolean
   }
-
-export type MessagesSettings = Settings<AnthropicMessages.ProviderOptionsInput>
 
 const resourceBaseURL = (resourceName: string) => `https://${resourceName.trim()}.openai.azure.com/openai`
 
@@ -81,11 +69,7 @@ const chatRoute = OpenAIChat.route.with({
   auth: routeAuth,
 })
 
-// Claude on Foundry serves Anthropic Messages under the resource's `services.ai.azure.com` host and accepts the
-// resource key as `x-api-key`; it rejects `api-key`.
-const messagesRoute = AnthropicMessages.route.with({ id: "azure-anthropic-messages", provider: id })
-
-export const routes = [responsesRoute, chatRoute, messagesRoute]
+export const routes = [responsesRoute, chatRoute]
 
 const defaults = (input: Config) => {
   const {
@@ -104,9 +88,13 @@ const defaults = (input: Config) => {
   return rest
 }
 
-const auth = (input: Config, header = "api-key") => {
+const auth = (input: Config) => {
   if ("auth" in input && input.auth) return input.auth
-  return Auth.remove("authorization").andThen(AuthOptions.apiKey(input, "AZURE_OPENAI_API_KEY", Auth.header(header)))
+  return Auth.remove("authorization").andThen(
+    Auth.optional("apiKey" in input ? input.apiKey : undefined, "apiKey")
+      .orElse(Auth.config("AZURE_OPENAI_API_KEY"))
+      .pipe(Auth.header("api-key")),
+  )
 }
 
 const configuredRoute = <Body, Prepared, Compact extends CompactionOperations | undefined>(
@@ -141,47 +129,13 @@ export const configure = (input: Config) => {
   const chat = (modelID: string | ModelID) =>
     configuredRoute(chatRoute, input, modelID)
       .with(withOpenAIOptions(modelID, modelDefaults))
-      .model<OpenAIProviderOptionsInput>({ id: modelID, capabilities: { promptCacheKey: true } })
-
-  const messages = (modelID: string | ModelID) =>
-    messagesRoute
-      .with({
-        ...modelDefaults,
-        auth: auth(input, "x-api-key"),
-        endpoint: {
-          baseURL: Endpoint.trimBaseUrl(
-            input.baseURL ?? `https://${input.resourceName!.trim()}.services.ai.azure.com/anthropic/v1`,
-          ),
-          query: input.queryParams,
-        },
-      })
-      .model<AnthropicMessages.ProviderOptionsInput>({ id: modelID })
-
-  const image = (modelID: string | ModelID, providerOptions?: ProviderOptions) => {
-    const target = endpoint(input, modelID)
-    const transport = mergeTransport(input, { http: { query: target.query } })
-    const media = MediaRoute.deployment({ ...transport, baseURL: target.baseURL }, auth(input))
-    return OpenAIImages.model({ ...media, id: modelID, provider: id, providerOptions })
-  }
-
-  const embedding = (modelID: string | ModelID, providerOptions?: ProviderOptions) =>
-    OpenAIEmbeddings.route
-      .with({
-        provider: id,
-        endpoint: endpoint(input, modelID),
-        auth: auth(input),
-        ...mergeTransport(input),
-      })
-      .model({ id: modelID, providerOptions })
+      .model<OpenAIProviderOptionsInput>({ id: modelID, compatibility: { supportsPromptCacheKey: true } })
 
   return {
     id,
     model: responses,
     responses,
     chat,
-    messages,
-    image,
-    embedding,
     configure,
   }
 }
@@ -201,7 +155,7 @@ const config = ({
   resourceName,
   useDeploymentBasedUrls,
   ...providerOptions
-}: Settings<Config["providerOptions"]>): Config => {
+}: Settings): Config => {
   const common = {
     apiKey,
     apiVersion,
@@ -216,25 +170,13 @@ const config = ({
   throw new ProviderConfigurationError({ provider: id, message: "Azure requires resourceName or baseURL" })
 }
 
-export const responsesModel: ProviderPackage.Model<
+export const responsesModel: ProviderPackage.Definition<
   Settings,
   OpenAIProviderOptionsInput,
   typeof responsesRoute.compact
-> = (modelID, settings) => configure(config(settings)).responses(modelID)
-export const chatModel: ProviderPackage.Model<Settings, OpenAIProviderOptionsInput> = (modelID, settings) =>
-  configure(config(settings)).chat(modelID)
-export const messagesModel: ProviderPackage.Model<MessagesSettings, AnthropicMessages.ProviderOptionsInput> = (
+>["model"] = (modelID, settings) => configure(config(settings)).responses(modelID)
+export const chatModel: ProviderPackage.Definition<Settings, OpenAIProviderOptionsInput>["model"] = (
   modelID,
   settings,
-) => configure(config(settings)).messages(modelID)
-export const imageModel = (modelID: string, settings: Settings) => {
-  const input = config(settings)
-  return configure(input).image(modelID, input.providerOptions)
-}
-export const embeddingModel = (modelID: string, settings: Settings) => {
-  const input = config(settings)
-  return configure(input).embedding(modelID, input.providerOptions)
-}
+) => configure(config(settings)).chat(modelID)
 export const model = responsesModel
-export const responses = responsesModel
-export const chat = chatModel

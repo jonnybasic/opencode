@@ -9,18 +9,6 @@ const server: ServerConnection.HttpBase = {
 const info = (version = "1.2.3") =>
   Response.json({ version, pid: 1, urls: [server.url], paths: { tmp: "/tmp/opencode" } })
 
-// SAFETY: `checkServerHealth` only calls `fetch(input, init)`, which these fakes implement; none reads `preconnect`.
-const fakeFetch = (handler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) =>
-  handler as typeof globalThis.fetch
-
-// Puts back the `AbortSignal.timeout` a test replaced, or removes the stand-in when the runtime had none.
-function restoreTimeout(descriptor: PropertyDescriptor | undefined) {
-  if (descriptor) return void Object.defineProperty(AbortSignal, "timeout", descriptor)
-
-  const signal: Partial<typeof AbortSignal> = AbortSignal
-  delete signal.timeout
-}
-
 function abortFromInput(input: RequestInfo | URL, init?: RequestInit) {
   if (init?.signal) return init.signal
 
@@ -33,14 +21,14 @@ describe("checkServerHealth", () => {
   test.each([undefined, "secret"])("reads /api/info authenticating with only the password (%s)", async (password) => {
     const requests: { path: string; authorization: string | null }[] = []
 
-    const fetch = fakeFetch(async (input, init) => {
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof URL ? input : new URL(input instanceof Request ? input.url : input)
       requests.push({ path: url.pathname, authorization: new Headers(init?.headers).get("authorization") })
 
       return info("2.0.0")
-    })
+    }) as typeof globalThis.fetch
 
-    expect(await checkServerHealth({ ...server, password }, fetch)).toEqual({ type: "healthy", version: "2.0.0" })
+    expect(await checkServerHealth({ ...server, password }, fetch)).toEqual({ healthy: true, version: "2.0.0" })
     expect(requests).toEqual([
       { path: "/api/info", authorization: password ? `Basic ${btoa(`opencode:${password}`)}` : null },
     ])
@@ -49,16 +37,13 @@ describe("checkServerHealth", () => {
   test("reports rejected credentials without retrying", async () => {
     let calls = 0
 
-    const fetch = fakeFetch(async () => {
+    const fetch = (async () => {
       calls++
 
-      return new Response(`{"_tag":"UnauthorizedError","message":"Authentication required"}`, {
-        status: 401,
-        headers: { "content-type": "application/json" },
-      })
-    })
+      return Response.json({ _tag: "UnauthorizedError", message: "Authentication required" }, { status: 401 })
+    }) as unknown as typeof globalThis.fetch
 
-    expect(await checkServerHealth(server, fetch)).toEqual({ type: "unauthorized" })
+    expect(await checkServerHealth(server, fetch)).toEqual({ healthy: false, unauthorized: true })
     expect(calls).toBe(1)
   })
 
@@ -74,9 +59,13 @@ describe("checkServerHealth", () => {
       },
     })
 
-    const fetch = fakeFetch(async () => info())
+    const fetch = (async () => info()) as unknown as typeof globalThis.fetch
 
-    await checkServerHealth(server, fetch).finally(() => restoreTimeout(timeout))
+    await checkServerHealth(server, fetch).finally(() => {
+      if (timeout) Object.defineProperty(AbortSignal, "timeout", timeout)
+
+      if (!timeout) delete (AbortSignal as Partial<typeof AbortSignal>).timeout
+    })
 
     expect(timeoutMs).toBe(30_000)
   })
@@ -90,37 +79,39 @@ describe("checkServerHealth", () => {
 
     let aborted = false
 
-    const fetch = fakeFetch(
-      (input, init) =>
-        new Promise<Response>((_resolve, reject) => {
-          const signal = abortFromInput(input, init)
-          signal?.addEventListener(
-            "abort",
-            () => {
-              aborted = true
-              reject(new DOMException("Aborted", "AbortError"))
-            },
-            { once: true },
-          )
-        }),
-    )
+    const fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = abortFromInput(input, init)
+        signal?.addEventListener(
+          "abort",
+          () => {
+            aborted = true
+            reject(new DOMException("Aborted", "AbortError"))
+          },
+          { once: true },
+        )
+      })) as unknown as typeof globalThis.fetch
 
     const result = await checkServerHealth(server, fetch, {
       timeoutMs: 10,
-    }).finally(() => restoreTimeout(timeout))
+    }).finally(() => {
+      if (timeout) Object.defineProperty(AbortSignal, "timeout", timeout)
+
+      if (!timeout) delete (AbortSignal as Partial<typeof AbortSignal>).timeout
+    })
 
     expect(aborted).toBe(true)
-    expect(result).toEqual({ type: "unreachable" })
+    expect(result).toEqual({ healthy: false })
   })
 
   test("uses provided abort signal", async () => {
     let signal: AbortSignal | undefined
 
-    const fetch = fakeFetch(async (input, init) => {
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       signal = abortFromInput(input, init)
 
       return info()
-    })
+    }) as unknown as typeof globalThis.fetch
 
     const abort = new AbortController()
     await checkServerHealth(server, fetch, {
@@ -133,13 +124,13 @@ describe("checkServerHealth", () => {
   test("retries transient failures and eventually succeeds", async () => {
     let count = 0
 
-    const fetch = fakeFetch(async () => {
+    const fetch = (async () => {
       count += 1
 
       if (count < 3) throw new TypeError("network")
 
       return info()
-    })
+    }) as unknown as typeof globalThis.fetch
 
     const result = await checkServerHealth(server, fetch, {
       retryCount: 2,
@@ -147,16 +138,16 @@ describe("checkServerHealth", () => {
     })
 
     expect(count).toBe(3)
-    expect(result).toEqual({ type: "healthy", version: "1.2.3" })
+    expect(result).toEqual({ healthy: true, version: "1.2.3" })
   })
 
-  test("returns unreachable when retries are exhausted", async () => {
+  test("returns unhealthy when retries are exhausted", async () => {
     let count = 0
 
-    const fetch = fakeFetch(async () => {
+    const fetch = (async () => {
       count += 1
       throw new TypeError("network")
-    })
+    }) as unknown as typeof globalThis.fetch
 
     const result = await checkServerHealth(server, fetch, {
       retryCount: 2,
@@ -164,6 +155,6 @@ describe("checkServerHealth", () => {
     })
 
     expect(count).toBe(3)
-    expect(result).toEqual({ type: "unreachable" })
+    expect(result).toEqual({ healthy: false })
   })
 })

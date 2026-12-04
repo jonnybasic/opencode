@@ -20,13 +20,11 @@ export function serverAddress(value: string) {
 const CODE = /^[A-Za-z0-9_-]+$/
 
 const decodePayload = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({ code: Schema.String, urls: Schema.Array(Schema.String), name: Schema.optional(Schema.String) }),
-  ),
+  Schema.fromJsonString(Schema.Struct({ code: Schema.String, urls: Schema.Array(Schema.String) })),
 )
 
 // `opencode pair` prints links carrying a single-use code that the server exchanges for a session token.
-// Its QR code carries the same code with every reachable server address as {"code","urls","name"?} JSON.
+// Its QR code carries the same code with every reachable server address as {"code","urls"} JSON.
 export function pairingLink(value: string) {
   const trimmed = value.trim()
 
@@ -38,7 +36,7 @@ export function pairingLink(value: string) {
 
     if (urls.length === 0 || urls.some((url) => url === undefined)) return
 
-    return { urls: urls.filter((url) => url !== undefined), code: payload.code, name: payload.name }
+    return { urls: urls.filter((url) => url !== undefined), code: payload.code }
   }
 
   const url = URL.parse(trimmed)
@@ -130,5 +128,5 @@ async function preferFirst(
   const http = { url: first, password: pairing.password }
   const health = await checkServerHealth(http, globalThis.fetch, { signal: AbortSignal.timeout(5_000), retryCount: 0 })
 
-  return health.type === "healthy" ? http : pairing
+  return health.healthy ? http : pairing
 }

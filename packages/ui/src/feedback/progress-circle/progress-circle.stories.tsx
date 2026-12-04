@@ -1,5 +1,5 @@
 import { For } from "solid-js"
-import { ProgressCircle, type ProgressCircleProps } from "./progress-circle"
+import { ProgressCircle } from "./progress-circle"
 
 export default {
   title: "UI/ProgressCircle",
@@ -8,7 +8,6 @@ export default {
   tags: ["autodocs"],
   args: {
     percentage: 60,
-    appearance: "compact",
   },
   argTypes: {
     percentage: { control: { type: "range", min: 0, max: 100, step: 1 } },
@@ -19,31 +18,28 @@ export default {
 export const Playground = {}
 
 export const Progress = {
-  args: { percentage: 50 },
-  render: (props: ProgressCircleProps) => (
+  render: () => (
     <div style={{ display: "flex", gap: "16px", "align-items": "center" }}>
-      <For each={[0, 25, props.percentage, 75, 100]}>
-        {(percentage) => <ProgressCircle appearance={props.appearance} percentage={percentage} />}
-      </For>
+      <For each={[0, 25, 50, 75, 100]}>{(percentage) => <ProgressCircle percentage={percentage} />}</For>
     </div>
   ),
 }
 
 export const Sizes = {
-  render: (props: ProgressCircleProps) => (
+  render: () => (
     <div style={{ display: "flex", gap: "16px", "align-items": "center" }}>
-      <ProgressCircle {...props} size={12} />
-      <ProgressCircle {...props} />
-      <ProgressCircle {...props} size={20} strokeWidth={2} />
+      <ProgressCircle percentage={60} size={12} />
+      <ProgressCircle percentage={60} />
+      <ProgressCircle percentage={60} size={20} strokeWidth={2} />
     </div>
   ),
 }
 
 export const Indicator = {
-  args: { appearance: "indicator" },
-  render: (props: ProgressCircleProps) => (
+  render: () => (
     <ProgressCircle
-      {...props}
+      appearance="indicator"
+      percentage={60}
       size={16}
       strokeWidth={2}
       style={{

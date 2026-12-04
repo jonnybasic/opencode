@@ -1,10 +1,11 @@
 import { Effect, Schema } from "effect"
 import type { HttpClientResponse } from "effect/http"
+import type { Status } from "../generation.js"
 import { Media } from "../media.js"
 import { MediaProtocol } from "../route/media-protocol.js"
 import { MediaRoute } from "../route/media.js"
 import { mergeJsonRecords } from "../schema/index.js"
-import { VideoModel, VideoResponse, seconds, type VideoRequest } from "../video.js"
+import { VideoModel, VideoResponse, type VideoRequestFor } from "../video.js"
 import { ProviderShared, optionalNull } from "./shared.js"
 
 const route = MediaProtocol.identity({ id: "xai-video", name: "xAI Video", provider: "xai" })
@@ -19,24 +20,21 @@ export const STATUS_PATH = "/videos"
 // ---------------------------------------------------------------------------
 
 /**
- * Provider-native options. Common fields (`start`, `end`, `references`, `duration`, `aspect`, `resolution`,
- * `sound`) live on the request. `mode` sends the request to the edit or extension endpoint with a native
- * `video: { url }` source; `reference_audios` takes preset `voice_id`s.
+ * Provider-native options. Common fields (`frames`, `references`, `video`, `durationSeconds`, `aspectRatio`,
+ * `resolution`, `audio`) live on the request. `mode` selects the endpoint a `video` input is sent to.
  */
 export type XAIVideoOptions = {
   readonly mode?: "edit" | "extend"
-  readonly video?: { readonly url: string } | { readonly file_id: string }
   readonly reference_audios?: ReadonlyArray<{ readonly voice_id: string }>
 } & Record<string, unknown>
 
-export type Request = VideoRequest<VideoModel<XAIVideoOptions>>
+export type Request = VideoRequestFor<XAIVideoOptions>
 
 // ---------------------------------------------------------------------------
 // 2. Token and response schemas
 // ---------------------------------------------------------------------------
 
-/** The provider's job ID; it is all a later status, result or cancel call needs. */
-export const Token = Schema.String
+export const Token = Schema.Struct({ requestID: Schema.String })
 export type Token = Schema.Schema.Type<typeof Token>
 
 const StartResponse = Schema.Struct({ request_id: Schema.String })
@@ -65,7 +63,7 @@ const STATUS = {
   done: "completed",
   failed: "failed",
   expired: "expired",
-} as const satisfies Record<string, MediaProtocol.State>
+} as const satisfies Record<string, Status>
 
 // Documented video error codes; `service_unavailable`, `internal_error`, and unknown codes are provider-side.
 const FAILURE = {
@@ -90,22 +88,10 @@ const nativeOptions = (options: XAIVideoOptions | undefined) => {
 }
 
 const fromRequest = Effect.fn("XAIVideo.fromRequest")(function* (request: Request) {
-  const references = request.references ?? []
-  if (references.some((asset) => asset.kind === "video"))
-    return yield* route.unsupported("video.references", `${route.name} has no reference video input`)
-  const image = request.start === undefined ? undefined : yield* mediaInput(request.start)
-  const lastFrame = request.end === undefined ? undefined : yield* mediaInput(request.end)
-  const images = yield* Effect.forEach(
-    references.filter((asset) => asset.kind !== "audio"),
-    mediaInput,
-  )
-  const audios = yield* Effect.forEach(
-    references.filter((asset) => asset.kind === "audio"),
-    (asset) =>
-      ProviderShared.mediaReference(asset, route.provider, route.name).pipe(
-        Effect.map((reference) => ({ url: reference.value })),
-      ),
-  )
+  const image = request.frames?.first === undefined ? undefined : yield* mediaInput(request.frames.first)
+  const lastFrame = request.frames?.last === undefined ? undefined : yield* mediaInput(request.frames.last)
+  const video = request.video === undefined ? undefined : yield* mediaInput(request.video)
+  const references = yield* Effect.forEach(request.references ?? [], mediaInput)
   return MediaProtocol.json(
     mergeJsonRecords(
       {
@@ -113,13 +99,12 @@ const fromRequest = Effect.fn("XAIVideo.fromRequest")(function* (request: Reques
         prompt: request.prompt,
         image,
         last_frame: lastFrame,
-        reference_images: images.length === 0 ? undefined : images,
-        reference_audios: audios.length === 0 ? undefined : audios,
-        duration: request.duration === undefined ? undefined : seconds(request.duration),
-        // xAI follows the input image's shape when a start frame is set, which is what `auto` asks for.
-        aspect_ratio: request.aspect === "auto" && request.start !== undefined ? undefined : request.aspect,
+        reference_images: references.length === 0 ? undefined : references,
+        video,
+        duration: request.durationSeconds,
+        aspect_ratio: request.aspectRatio,
         resolution: request.resolution,
-        generate_audio: request.sound,
+        generate_audio: request.audio,
       },
       nativeOptions(request.providerOptions),
       request.http?.body,
@@ -132,7 +117,7 @@ const fromRequest = Effect.fn("XAIVideo.fromRequest")(function* (request: Reques
 // ---------------------------------------------------------------------------
 
 const decodeStart = route.decodeStarted(StartResponse, (value) => ({
-  token: value.request_id,
+  token: { requestID: value.request_id },
   snapshot: { id: value.request_id, status: "running" },
 }))
 
@@ -147,11 +132,8 @@ const decodeStatus = Effect.fn("XAIVideo.decodeStatus")(function* (
   context: MediaProtocol.PollContext<Token>,
 ) {
   const output = yield* decodeVideoStatus(response)
-  return {
-    id: context.token,
-    ...MediaProtocol.status(STATUS, output.value.status),
-    progress: fraction(output.value.progress),
-  }
+  const status = yield* MediaProtocol.status(STATUS, output.value.status, output)
+  return { id: context.token.requestID, status, progress: fraction(output.value.progress) }
 })
 
 const decodeResult = Effect.fn("XAIVideo.decodeResult")(function* (
@@ -160,8 +142,8 @@ const decodeResult = Effect.fn("XAIVideo.decodeResult")(function* (
 ) {
   const output = yield* decodeVideoStatus(response)
   const decoded = output.value
-  const status = MediaProtocol.state(STATUS, decoded.status)
-  if (status === "running") return yield* output.pending(context.token)
+  const status = yield* MediaProtocol.status(STATUS, decoded.status, output)
+  if (status === "running") return yield* output.pending(context.token.requestID)
   if (status === "failed") {
     const code = decoded.error?.code ?? undefined
     const message = decoded.error?.message ?? undefined
@@ -171,11 +153,15 @@ const decodeResult = Effect.fn("XAIVideo.decodeResult")(function* (
       MediaProtocol.failure(FAILURE, code),
     )
   }
-  if (status !== "completed") return yield* output.ended("expired", `${route.name} request ${context.token} expired`)
-  // `respect_moderation: false` marks a filtered result; a URL may still be present, so only a missing one fails.
-  const moderated = decoded.video?.respect_moderation === false
+  if (status !== "completed")
+    return yield* output.ended("expired", `${route.name} request ${context.token.requestID} expired`)
+  // `respect_moderation: false` marks a filtered result; a URL may still be present, so report it as a notice.
+  const notices =
+    decoded.video?.respect_moderation === false
+      ? [{ type: "moderated" as const, message: `${route.name} flagged the generated video for moderation` }]
+      : undefined
   const url = decoded.video?.url ?? undefined
-  if (url === undefined && moderated)
+  if (url === undefined && notices !== undefined)
     return yield* output.contentPolicy(`${route.name} withheld the video for moderation`)
   if (url === undefined) return yield* output.invalid(`${route.name} completed without a video URL`)
   const duration = decoded.video?.duration ?? undefined
@@ -186,13 +172,8 @@ const decodeResult = Effect.fn("XAIVideo.decodeResult")(function* (
         info: duration === undefined ? undefined : { durationSeconds: duration },
       }),
     ],
-    providerMetadata: {
-      xai: {
-        requestId: context.token,
-        model: decoded.model ?? undefined,
-        respectModeration: decoded.video?.respect_moderation ?? undefined,
-      },
-    },
+    notices,
+    providerMetadata: { xai: { requestId: context.token.requestID, model: decoded.model ?? undefined } },
   })
 })
 
@@ -200,24 +181,24 @@ const decodeResult = Effect.fn("XAIVideo.decodeResult")(function* (
 // 7. Protocol and route
 // ---------------------------------------------------------------------------
 
-const statusPath = (token: Token) => `${STATUS_PATH}/${encodeURIComponent(token)}`
+const statusPath = (token: Token) => `${STATUS_PATH}/${token.requestID}`
 
 export const protocol = MediaProtocol.queued<Request, VideoResponse, Token>(route, {
   token: Token,
+  unsupported: ["n", "seed", "negativePrompt"],
   start: { body: { from: fromRequest }, decode: decodeStart },
   status: { path: statusPath, decode: decodeStatus },
   result: { path: statusPath, decode: decodeResult },
 })
 
-// `providerOptions.mode` sends the native `video` source to the edit or extension endpoint.
+// A source video goes to `/videos/edits` unless `providerOptions.mode` asks for an extension.
 const startPath = (request: Request) => {
-  if (request.providerOptions?.mode === "edit") return EDIT_PATH
-  if (request.providerOptions?.mode === "extend") return EXTEND_PATH
-  return PATH
+  if (request.video === undefined) return PATH
+  return request.providerOptions?.mode === "extend" ? EXTEND_PATH : EDIT_PATH
 }
 
 export const model = (input: MediaRoute.ModelInput) =>
-  VideoModel.fromRoute<XAIVideoOptions>(
+  VideoModel.fromRoute<XAIVideoOptions, Token>(
     {
       protocol,
       baseURL: DEFAULT_BASE_URL,

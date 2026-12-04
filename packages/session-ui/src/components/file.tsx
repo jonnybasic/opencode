@@ -1,5 +1,6 @@
 import { sampledChecksum } from "@opencode/util/encode"
 import {
+  areFilesEqual,
   areOptionsEqual,
   DEFAULT_VIRTUAL_FILE_METRICS,
   type DiffLineAnnotation,
@@ -19,23 +20,20 @@ import {
 import { type PreloadFileDiffResult, type PreloadMultiFileDiffResult } from "@pierre/diffs/ssr"
 import { createMediaQuery } from "@solid-primitives/media"
 import { makeEventListener } from "@solid-primitives/event-listener"
-import {
-  ComponentProps,
-  createEffect,
-  createMemo,
-  createSignal,
-  on,
-  onCleanup,
-  onMount,
-  Show,
-  splitProps,
-  untrack,
-} from "solid-js"
+import { ComponentProps, createEffect, createMemo, createSignal, onCleanup, onMount, Show, splitProps } from "solid-js"
 import { createDefaultOptions, styleVariables } from "../pierre"
 import { markCommentedDiffLines, markCommentedFileLines } from "../pierre/commented-lines"
 import { fixDiffSelection, findDiffSide, type DiffSelectionSide } from "../pierre/diff-selection"
 import { createFileFind } from "../pierre/file-find"
-import { applyViewerScheme, getViewerHost, getViewerRoot, observeViewerScheme } from "../pierre/file-runtime"
+import {
+  applyViewerScheme,
+  clearReadyWatcher,
+  createReadyWatcher,
+  getViewerHost,
+  getViewerRoot,
+  notifyShadowReady,
+  observeViewerScheme,
+} from "../pierre/file-runtime"
 import {
   findCodeSelectionSide,
   findDiffLineNumber,
@@ -43,35 +41,13 @@ import {
   findFileLineNumber,
   readShadowLineSelection,
 } from "../pierre/file-selection"
-import {
-  diffExpectsRows,
-  INITIAL_VIEWER_RENDER_STATE,
-  POOL_INIT_TIMEOUT_MS,
-  readPoolState,
-  ROWS_READY_TIMEOUT_MS,
-  selectMountedSpec,
-  selectRevision,
-  transitionViewerRender,
-  type ViewerInstanceSpec,
-  type ViewerRenderEffect,
-  type ViewerRenderEvent,
-  type ViewerRenderRequest,
-  type ViewerTarget,
-} from "../pierre/render-machine"
-import {
-  createFileSelectionState,
-  selectPointerTracking,
-  selectSelectedRange,
-  transitionFileSelection,
-  type FileSelectionEffect,
-  type FileSelectionEvent,
-} from "../pierre/selection-machine"
-import type { CommentSelectionSample } from "../pierre/comment-selection-machine"
-import { acquireVirtualizer, virtualizeLineThreshold, virtualMetrics } from "../pierre/virtualizer"
+import { createLineNumberSelectionBridge, restoreShadowTextSelection } from "../pierre/selection-bridge"
+import { acquireVirtualizer, virtualMetrics } from "../pierre/virtualizer"
 import { getWorkerPool } from "../pierre/worker"
-import { FileCommentSelection } from "./file-comment-selection"
 import { FileMedia, type FileMediaOptions } from "./file-media"
 import { FileSearchBar } from "./file-search"
+
+const VIRTUALIZE_BYTES = 500_000
 
 const codeMetrics = {
   ...DEFAULT_VIRTUAL_FILE_METRICS,
@@ -84,8 +60,6 @@ type SharedProps<T> = {
   selectedLines?: SelectedLineRange | null
   commentedLines?: SelectedLineRange[]
   onLineNumberSelectionEnd?: (selection: SelectedLineRange | null) => void
-  /** Offers an Add comment button on text selected in the code, and reports the lines it covers. */
-  onCommentSelection?: (range: SelectedLineRange) => void
   onRendered?: () => void
   class?: string
   classList?: ComponentProps<"div">["classList"]
@@ -147,7 +121,6 @@ const sharedKeys = [
   "onLineSelected",
   "onLineSelectionEnd",
   "onLineNumberSelectionEnd",
-  "onCommentSelection",
   "onRendered",
   "preloadedDiff",
 ] as const
@@ -163,49 +136,42 @@ const diffKeys = ["fileDiff", "before", "after", "virtualize", ...sharedKeys] as
 type MouseHit = {
   line: number | undefined
   numberColumn: boolean
-  side: DiffSelectionSide | undefined
-}
-
-type SelectionCallbacks = {
-  onLineSelected?: (range: SelectedLineRange | null) => void
-  onLineSelectionEnd?: (range: SelectedLineRange | null) => void
-  onLineNumberSelectionEnd?: (range: SelectedLineRange | null) => void
+  side?: DiffSelectionSide
 }
 
 type ViewerConfig = {
   enableLineSelection: () => boolean
   selectedLines: () => SelectedLineRange | null | undefined
-  callbacks: SelectionCallbacks
+  commentedLines: () => SelectedLineRange[]
+  onLineSelectionEnd: (range: SelectedLineRange | null) => void
 
   // mode-specific callbacks
-  lineForElement: (node: HTMLElement) => number | undefined
-  sideForElement?: (node: HTMLElement) => DiffSelectionSide | undefined
-  lineForNode: (node: Node | null) => number | undefined
-  sideForNode: (node: Node | null) => SelectedLineRange["side"]
-  /** Shows a range in Pierre, adjusted to the rows it has drawn. */
-  applySelection: (range: SelectedLineRange | null) => void
-  /** Adjusts a range Pierre reports before the machine stores it. */
-  normalize?: (range: SelectedLineRange | null) => SelectedLineRange | null | undefined
+  lineFromMouseEvent: (event: MouseEvent) => MouseHit
+  setSelectedLines: (range: SelectedLineRange | null, preserve?: { root: ShadowRoot; text: Range }) => void
+  updateSelection: (preserveTextSelection: boolean) => void
+  buildDragSelection: () => SelectedLineRange | undefined
+  buildClickSelection: () => SelectedLineRange | undefined
+  onDragStart: (hit: MouseHit) => void
+  onDragMove: (hit: MouseHit) => void
+  onDragReset: () => void
+  markCommented: (root: ShadowRoot, ranges: SelectedLineRange[]) => void
 }
-
-type PointerMove = {
-  type: "pointer.move"
-  buttons: number
-  line: number | undefined
-}
-
-const POINTER_UP: FileSelectionEvent = Object.freeze({ type: "pointer.up" })
-
-const POINTER_CANCELLED: FileSelectionEvent = Object.freeze({ type: "pointer.cancelled" })
 
 function useFileViewer(config: ViewerConfig) {
   let wrapper!: HTMLDivElement
   let container!: HTMLDivElement
   let overlay!: HTMLDivElement
-  let selection = createFileSelectionState()
-  // Pointer moves reuse one hit and one event so hovering and dragging allocate nothing per move.
-  const hit: MouseHit = { line: undefined, numberColumn: false, side: undefined }
-  const moveEvent: PointerMove = { type: "pointer.move", buttons: 0, line: undefined }
+  let selectionFrame: number | undefined
+  let dragFrame: number | undefined
+  let dragStart: number | undefined
+  let dragEnd: number | undefined
+  let dragMoved = false
+  let lastSelection: SelectedLineRange | null = null
+  let pendingSelectionEnd = false
+
+  const ready = createReadyWatcher()
+  const bridge = createLineNumberSelectionBridge()
+  const [rendered, setRendered] = createSignal(0)
 
   const getRoot = () => getViewerRoot(container)
   const getHost = () => getViewerHost(container)
@@ -216,70 +182,129 @@ function useFileViewer(config: ViewerConfig) {
     getRoot,
   })
 
-  // -- selection machine --
+  // -- selection scheduling --
 
-  const run = (effect: FileSelectionEffect) => {
-    if (effect.type === "apply-selection") return config.applySelection(effect.range)
+  const scheduleSelectionUpdate = () => {
+    if (selectionFrame !== undefined) return
+    selectionFrame = requestAnimationFrame(() => {
+      selectionFrame = undefined
+      const finishing = pendingSelectionEnd
+      config.updateSelection(finishing)
 
-    if (effect.type === "notify-line-selected") return config.callbacks.onLineSelected?.(effect.range)
-
-    // Report the range as Pierre shows it: a diff drag that ends above its start is stored top to bottom.
-    const range = normalize(effect.range)
-
-    if (config.callbacks.onLineSelectionEnd) return config.callbacks.onLineSelectionEnd(range)
-
-    if (effect.fromNumberDrag) config.callbacks.onLineNumberSelectionEnd?.(range)
-  }
-
-  // Applying a range makes Pierre report it back through `onLineSelected`, which dispatches again from inside `run`.
-  const dispatch = (event: FileSelectionEvent) => {
-    const step = transitionFileSelection(selection, event)
-    selection = step.state
-    step.effects.forEach(run)
-  }
-
-  const normalize = (range: SelectedLineRange | null) => {
-    const next = config.normalize?.(range)
-
-    return next === undefined ? range : next
-  }
-
-  // -- pointer handlers --
-
-  const handlePointerDown = (event: PointerEvent) => {
-    if (event.button !== 0) return
-    fillMouseHit(hit, event, config.lineForElement, config.sideForElement)
-    dispatch({
-      type: "pointer.down",
-      button: event.button,
-      column: hit.numberColumn ? "numbers" : "text",
-      line: hit.line,
-      side: hit.side,
-      touch: event.pointerType === "touch",
+      if (!pendingSelectionEnd) return
+      pendingSelectionEnd = false
+      config.onLineSelectionEnd(lastSelection)
     })
   }
 
-  const handlePointerMove = (event: PointerEvent) => {
-    if (!selectPointerTracking(selection)) return
-    moveEvent.buttons = event.buttons
-    moveEvent.line = undefined
+  const scheduleDragUpdate = () => {
+    if (dragFrame !== undefined) return
+    dragFrame = requestAnimationFrame(() => {
+      dragFrame = undefined
+      const selected = config.buildDragSelection()
 
-    if ((event.buttons & 1) !== 0) {
-      fillMouseHit(hit, event, config.lineForElement)
-      moveEvent.line = hit.line
+      if (selected) config.setSelectedLines(selected)
+    })
+  }
+
+  // -- mouse handlers --
+
+  const handleMouseDown = (event: MouseEvent) => {
+    if (!config.enableLineSelection()) return
+
+    if (event.button !== 0) return
+
+    const hit = config.lineFromMouseEvent(event)
+
+    if (hit.numberColumn) {
+      bridge.begin(true, hit.line)
+
+      return
     }
 
-    dispatch(moveEvent)
+    if (hit.line === undefined) return
+
+    bridge.begin(false, hit.line)
+    dragStart = hit.line
+    dragEnd = hit.line
+    dragMoved = false
+    config.onDragStart(hit)
   }
 
-  const handlePointerUp = () => {
-    if (!selectPointerTracking(selection)) return
-    dispatch(POINTER_UP)
+  const handleMouseMove = (event: MouseEvent) => {
+    if (!config.enableLineSelection()) return
+
+    const hit = config.lineFromMouseEvent(event)
+
+    if (bridge.track(event.buttons, hit.line)) return
+
+    if (dragStart === undefined) return
+
+    if ((event.buttons & 1) === 0) {
+      dragStart = undefined
+      dragEnd = undefined
+      dragMoved = false
+      config.onDragReset()
+      bridge.finish()
+
+      return
+    }
+
+    if (hit.line === undefined) return
+    dragEnd = hit.line
+    dragMoved = true
+    config.onDragMove(hit)
+    scheduleDragUpdate()
   }
 
-  const handlePointerCancel = () => {
-    if (!selectPointerTracking(selection)) return
-    dispatch(POINTER_CANCELLED)
+  const handleMouseUp = () => {
+    if (!config.enableLineSelection()) return
+
+    if (bridge.finish() === "numbers") return
+
+    if (dragStart === undefined) return
+
+    if (!dragMoved) {
+      pendingSelectionEnd = false
+      const selected = config.buildClickSelection()
+
+      const next =
+        selected &&
+        lastSelection?.start === selected.start &&
+        lastSelection.end === selected.end &&
+        lastSelection.side === selected.side &&
+        (lastSelection.endSide ?? lastSelection.side) === (selected.endSide ?? selected.side)
+          ? null
+          : selected
+
+      if (next !== undefined) config.setSelectedLines(next)
+      config.onLineSelectionEnd(next === undefined ? lastSelection : next)
+      dragStart = undefined
+      dragEnd = undefined
+      dragMoved = false
+      config.onDragReset()
+
+      return
+    }
+
+    pendingSelectionEnd = true
+    scheduleDragUpdate()
+    scheduleSelectionUpdate()
+
+    dragStart = undefined
+    dragEnd = undefined
+    dragMoved = false
+    config.onDragReset()
+  }
+
+  const handleSelectionChange = () => {
+    if (!config.enableLineSelection()) return
+
+    if (dragStart === undefined) return
+    const selection = window.getSelection()
+
+    if (!selection || selection.isCollapsed) return
+    scheduleSelectionUpdate()
   }
 
   // -- shared effects --
@@ -289,24 +314,69 @@ function useFileViewer(config: ViewerConfig) {
   })
 
   createEffect(() => {
-    const range = config.selectedLines() ?? null
-    untrack(() => dispatch({ type: "selection.controlled", range }))
-  })
+    rendered()
+    const ranges = config.commentedLines()
+    const root = getRoot()
 
-  createEffect(() => {
-    if (!config.enableLineSelection()) {
-      dispatch({ type: "selection.disabled" })
+    if (!root) return
+
+    if (ranges.length === 0) {
+      config.markCommented(root, ranges)
 
       return
     }
 
-    makeEventListener(container, "pointerdown", handlePointerDown)
-    makeEventListener(container, "pointermove", handlePointerMove)
-    makeEventListener(window, "pointerup", handlePointerUp)
-    makeEventListener(window, "pointercancel", handlePointerCancel)
+    let frame: number | undefined
+
+    const mark = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        frame = undefined
+        config.markCommented(root, ranges)
+      })
+    }
+
+    const observer = new MutationObserver(mark)
+
+    observer.observe(root, { childList: true, subtree: true })
+    mark()
+
+    onCleanup(() => {
+      observer.disconnect()
+
+      if (frame !== undefined) cancelAnimationFrame(frame)
+    })
   })
 
-  onCleanup(() => dispatch({ type: "disposed" }))
+  createEffect(() => {
+    config.setSelectedLines(config.selectedLines() ?? null)
+  })
+
+  createEffect(() => {
+    if (!config.enableLineSelection()) return
+
+    makeEventListener(container, "mousedown", handleMouseDown)
+    makeEventListener(container, "mousemove", handleMouseMove)
+    makeEventListener(window, "mouseup", handleMouseUp)
+    makeEventListener(document, "selectionchange", handleSelectionChange)
+  })
+
+  onCleanup(() => {
+    clearReadyWatcher(ready)
+
+    if (selectionFrame !== undefined) cancelAnimationFrame(selectionFrame)
+
+    if (dragFrame !== undefined) cancelAnimationFrame(dragFrame)
+
+    selectionFrame = undefined
+    dragFrame = undefined
+    dragStart = undefined
+    dragEnd = undefined
+    dragMoved = false
+    bridge.reset()
+    lastSelection = null
+    pendingSelectionEnd = false
+  })
 
   return {
     get wrapper() {
@@ -327,55 +397,62 @@ function useFileViewer(config: ViewerConfig) {
     set overlay(v: HTMLDivElement) {
       overlay = v
     },
+    get dragStart() {
+      return dragStart
+    },
+    get dragEnd() {
+      return dragEnd
+    },
+    get lastSelection() {
+      return lastSelection
+    },
+    set lastSelection(v: SelectedLineRange | null) {
+      lastSelection = v
+    },
+    ready,
+    bridge,
+    rendered,
+    setRendered,
     getRoot,
     getHost,
     find,
-    /** The text selected in the code, as the lines it covers and where it sits on screen. */
-    sampleTextSelection: (): CommentSelectionSample | undefined => {
-      const root = getRoot()
-
-      if (!root || !wrapper) return
-
-      const selected = readShadowLineSelection({
-        root,
-        lineForNode: config.lineForNode,
-        sideForNode: config.sideForNode,
-      })
-
-      const range = selected && normalize(selected.range)
-
-      if (!selected || !range) return
-
-      const bounds = visibleBounds(wrapper)
-      const anchor = selectionAnchor(selected.text, selected.backward)
-
-      return {
-        range,
-        bounds,
-        anchor: anchor && anchor.bottom > bounds.top && anchor.top < bounds.bottom ? anchor : undefined,
-      }
-    },
-    /** Shows the current range again once Pierre has drawn fresh rows. */
-    reapplySelection: () => config.applySelection(selectSelectedRange(selection)),
-    /** Pierre's own line-number selection, passed in its options. */
-    lineCallbacks: {
-      onLineSelected: (range: SelectedLineRange | null) =>
-        dispatch({ type: "pierre.line-selected", range: normalize(range) }),
-      onLineSelectionEnd: (range: SelectedLineRange | null) =>
-        dispatch({ type: "pierre.selection-ended", range: normalize(range) }),
-    },
+    scheduleSelectionUpdate,
   }
 }
 
 type Viewer = ReturnType<typeof useFileViewer>
 
+type ModeAdapter = Omit<ViewerConfig, "enableLineSelection" | "selectedLines" | "commentedLines" | "onLineSelectionEnd">
+
+type ModeConfig = {
+  enableLineSelection: () => boolean
+  selectedLines: () => SelectedLineRange | null | undefined
+  commentedLines: () => SelectedLineRange[] | undefined
+  onLineSelectionEnd: (range: SelectedLineRange | null) => void
+}
+
 type RenderTarget = {
   cleanUp: () => void
+}
+
+type AnnotationTarget<A> = {
+  setLineAnnotations: (annotations: A[]) => void
+  rerender: () => void
 }
 
 type VirtualStrategy = {
   get: () => Virtualizer | undefined
   cleanup: () => void
+}
+
+function useModeViewer(config: ModeConfig, adapter: ModeAdapter) {
+  return useFileViewer({
+    enableLineSelection: config.enableLineSelection,
+    selectedLines: config.selectedLines,
+    commentedLines: () => config.commentedLines() ?? [],
+    onLineSelectionEnd: config.onLineSelectionEnd,
+    ...adapter,
+  })
 }
 
 function useSearchHandle(opts: {
@@ -396,256 +473,108 @@ function useSearchHandle(opts: {
   })
 }
 
-type ViewerRenderConfig<I extends RenderTarget, O> = {
+function createLineCallbacks(opts: {
   viewer: Viewer
-  /** Pierre options; a change redraws, and a draw always uses the latest ones. */
-  options: () => O
-  /** Reads every other input a draw depends on; a change requests a new draw. */
-  request: () => ViewerRenderRequest
-  create: (spec: ViewerInstanceSpec, options: O) => I
-  /** Applies options to a kept instance and returns whether its rows must render again. */
-  update: (instance: I, options: O) => boolean
-  draw: (instance: I, spec: ViewerInstanceSpec, forceRender: boolean) => void
-  isReady: (root: ShadowRoot) => boolean
-  annotations: () => unknown[]
-  applyAnnotations: (instance: I) => void
-  commentedLines: () => SelectedLineRange[]
-  markCommented: (root: ShadowRoot, ranges: SelectedLineRange[]) => void
-  /** Scrolls a range into a virtualized window; returns false while rows cannot be measured yet. */
-  reveal?: (instance: I, spec: ViewerInstanceSpec, range: SelectedLineRange) => boolean
-  onRendered: () => void
-}
+  normalize?: (range: SelectedLineRange | null) => SelectedLineRange | null | undefined
+  onLineSelected?: (range: SelectedLineRange | null) => void
+  onLineSelectionEnd?: (range: SelectedLineRange | null) => void
+  onLineNumberSelectionEnd?: (selection: SelectedLineRange | null) => void
+}) {
+  const select = (range: SelectedLineRange | null) => {
+    if (!opts.normalize) return range
+    const next = opts.normalize(range)
 
-type ViewerRender<I> = {
-  instance: () => I | undefined
-  requestReveal: (range: SelectedLineRange | undefined) => void
-}
+    if (next !== undefined) return next
 
-function useViewerRender<I extends RenderTarget, O>(config: ViewerRenderConfig<I, O>): ViewerRender<I> {
-  const viewer = config.viewer
-  let state = INITIAL_VIEWER_RENDER_STATE
-  let instance: I | undefined
-  let observer: MutationObserver | undefined
-  let poolTimer: ReturnType<typeof setTimeout> | undefined
-  let rowsTimer: ReturnType<typeof setTimeout> | undefined
-  let settleFrame: number | undefined
-  let findFrame: number | undefined
-  let releaseHeight: VoidFunction | undefined
-  const [revision, setRevision] = createSignal(selectRevision(state))
-
-  const cancelAsync = () => {
-    observer?.disconnect()
-    observer = undefined
-    clearTimeout(poolTimer)
-    clearTimeout(rowsTimer)
-    poolTimer = undefined
-    rowsTimer = undefined
-
-    if (settleFrame !== undefined) cancelAnimationFrame(settleFrame)
-    settleFrame = undefined
+    return range
   }
-
-  const watchRows = (attempt: number) => {
-    const done = () => {
-      observer?.disconnect()
-      observer = undefined
-      clearTimeout(rowsTimer)
-      rowsTimer = undefined
-      dispatch({ type: "rows.ready", attempt })
-    }
-
-    const watchRoot = (root: ShadowRoot) => {
-      observer?.disconnect()
-      observer = new MutationObserver(() => {
-        if (config.isReady(root)) done()
-      })
-      observer.observe(root, { childList: true, subtree: true })
-    }
-
-    const root = viewer.getRoot()
-
-    if (root && config.isReady(root)) return done()
-
-    rowsTimer = setTimeout(() => {
-      rowsTimer = undefined
-      dispatch({ type: "rows.timed-out", attempt })
-    }, ROWS_READY_TIMEOUT_MS)
-
-    if (root) return watchRoot(root)
-
-    observer = new MutationObserver(() => {
-      const next = viewer.getRoot()
-
-      if (!next) return
-
-      if (config.isReady(next)) return done()
-      watchRoot(next)
-    })
-    observer.observe(viewer.container, { childList: true, subtree: true })
-  }
-
-  const run = (effect: ViewerRenderEffect) => {
-    if (effect.type === "cancel-async") return cancelAsync()
-
-    if (effect.type === "await-pool") {
-      poolTimer = setTimeout(() => {
-        poolTimer = undefined
-        dispatch({ type: "pool.timed-out", attempt: effect.attempt })
-      }, POOL_INIT_TIMEOUT_MS)
-      void effect.pool.initialize().then(
-        () => dispatch({ type: "pool.settled", attempt: effect.attempt, ok: true }),
-        () => dispatch({ type: "pool.settled", attempt: effect.attempt, ok: false }),
-      )
-
-      return
-    }
-
-    if (effect.type === "preserve-height") {
-      releaseHeight ??= preserve(viewer)
-
-      return
-    }
-
-    if (effect.type === "release-height") {
-      releaseHeight?.()
-      releaseHeight = undefined
-
-      return
-    }
-
-    if (effect.type === "draw") {
-      if (effect.action === "reset") {
-        instance?.cleanUp()
-        instance = undefined
-      }
-
-      const options = config.options()
-      const forceRender = instance ? config.update(instance, options) : false
-
-      if (!instance) {
-        viewer.container.innerHTML = ""
-        instance = config.create(effect.spec, options)
-      }
-
-      config.draw(instance, effect.spec, forceRender)
-      applyViewerScheme(viewer.getHost())
-
-      return
-    }
-
-    if (effect.type === "sync-annotations")
-      return dispatch({ type: "annotations.synced", count: config.annotations().length })
-
-    if (effect.type === "apply-annotations") {
-      if (!instance) return
-      config.applyAnnotations(instance)
-
-      if (findFrame !== undefined) cancelAnimationFrame(findFrame)
-      findFrame = requestAnimationFrame(() => {
-        findFrame = undefined
-        viewer.find.refresh({ reset: true })
-      })
-
-      return
-    }
-
-    if (effect.type === "watch-rows") return watchRows(effect.attempt)
-
-    if (effect.type === "schedule-settle-frame") {
-      settleFrame = requestAnimationFrame(() => {
-        settleFrame = undefined
-        dispatch({ type: "settle.frame", attempt: effect.attempt })
-      })
-
-      return
-    }
-
-    if (effect.type === "reapply-selection") return viewer.reapplySelection()
-
-    if (effect.type === "try-reveal") {
-      const spec = selectMountedSpec(state)
-
-      if (!instance || !spec) return
-
-      if (!config.reveal || config.reveal(instance, spec, effect.range)) dispatch({ type: "reveal.completed" })
-
-      return
-    }
-
-    if (effect.type === "refresh-find") return viewer.find.refresh({ reset: true })
-
-    if (effect.type === "notify-rendered") return config.onRendered()
-
-    instance?.cleanUp()
-    instance = undefined
-
-    if (findFrame !== undefined) cancelAnimationFrame(findFrame)
-  }
-
-  // Effects can dispatch again synchronously (rows already drawn, annotations synced after a draw).
-  const dispatch = (event: ViewerRenderEvent) => {
-    const step = transitionViewerRender(state, event)
-    const changed = selectRevision(step.state) !== selectRevision(state)
-    state = step.state
-    step.effects.forEach(run)
-
-    if (changed && state.status !== "disposed") setRevision(selectRevision(state))
-  }
-
-  createEffect(() => {
-    config.options()
-    const request = config.request()
-    untrack(() => dispatch({ type: "render.requested", request }))
-  })
-
-  // Each draw syncs annotations itself, so only later changes dispatch here.
-  createEffect(
-    on(config.annotations, (annotations) => dispatch({ type: "annotations.synced", count: annotations.length }), {
-      defer: true,
-    }),
-  )
-
-  createEffect(() => {
-    revision()
-    const ranges = config.commentedLines()
-    const root = viewer.getRoot()
-
-    if (!root) return
-
-    if (ranges.length === 0) {
-      config.markCommented(root, ranges)
-
-      return
-    }
-
-    let frame: number | undefined
-
-    const mark = () => {
-      if (frame !== undefined) cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => {
-        frame = undefined
-        config.markCommented(root, ranges)
-      })
-    }
-
-    const watch = new MutationObserver(mark)
-
-    watch.observe(root, { childList: true, subtree: true })
-    mark()
-
-    onCleanup(() => {
-      watch.disconnect()
-
-      if (frame !== undefined) cancelAnimationFrame(frame)
-    })
-  })
-
-  onCleanup(() => dispatch({ type: "disposed" }))
 
   return {
-    instance: () => instance,
-    requestReveal: (range) => dispatch({ type: "reveal.requested", range }),
+    onLineSelected: (range: SelectedLineRange | null) => {
+      const next = select(range)
+      opts.viewer.lastSelection = next
+      opts.onLineSelected?.(next)
+    },
+    onLineSelectionEnd: (range: SelectedLineRange | null) => {
+      const next = select(range)
+      opts.viewer.lastSelection = next
+      opts.onLineSelectionEnd?.(next)
+
+      if (!opts.viewer.bridge.consume(next)) return
+      requestAnimationFrame(() => opts.onLineNumberSelectionEnd?.(next))
+    },
   }
+}
+
+function useAnnotationRerender<A>(opts: {
+  viewer: Viewer
+  current: () => AnnotationTarget<A> | undefined
+  annotations: () => A[]
+}) {
+  const applied = new WeakSet<AnnotationTarget<A>>()
+  createEffect(() => {
+    opts.viewer.rendered()
+    const active = opts.current()
+
+    if (!active) return
+    const annotations = opts.annotations()
+
+    // renderViewer always draws with empty annotations, so skip the extra rerender
+    // when this instance has nothing applied and nothing to apply.
+    if (annotations.length === 0 && !applied.has(active)) return
+
+    if (annotations.length === 0) applied.delete(active)
+    else applied.add(active)
+    active.setLineAnnotations(annotations)
+    active.rerender()
+    requestAnimationFrame(() => opts.viewer.find.refresh({ reset: true }))
+  })
+}
+
+function notifyRendered(opts: {
+  viewer: Viewer
+  isReady: (root: ShadowRoot) => boolean
+  settleFrames?: number
+  onReady: () => void
+}) {
+  notifyShadowReady({
+    state: opts.viewer.ready,
+    container: opts.viewer.container,
+    getRoot: opts.viewer.getRoot,
+    isReady: opts.isReady,
+    settleFrames: opts.settleFrames,
+    onReady: opts.onReady,
+  })
+}
+
+function renderViewer<I extends RenderTarget>(opts: {
+  viewer: Viewer
+  current: I | undefined
+  reset?: boolean
+  create: () => I
+  update?: (value: I) => void
+  assign: (value: I) => void
+  draw: (value: I) => void
+  onReady: () => void
+}) {
+  clearReadyWatcher(opts.viewer.ready)
+  const reset = opts.reset === true && opts.current !== undefined
+
+  if (reset) opts.current?.cleanUp()
+  const next = reset || !opts.current ? opts.create() : opts.current
+
+  if (reset || !opts.current) {
+    opts.viewer.container.innerHTML = ""
+    opts.assign(next)
+  } else {
+    opts.update?.(next)
+  }
+
+  opts.draw(next)
+
+  applyViewerScheme(opts.viewer.getHost())
+  opts.viewer.setRendered((value) => value + 1)
+  opts.onReady()
 }
 
 function preserve(viewer: Viewer) {
@@ -767,95 +696,33 @@ function parseLine(node: HTMLElement) {
   return value
 }
 
-function parseColumnLine(node: HTMLElement) {
-  if (!node.dataset.columnNumber) return
-  const value = parseInt(node.dataset.columnNumber, 10)
-
-  if (Number.isNaN(value)) return
-
-  return value
-}
-
-function fillMouseHit(
-  hit: MouseHit,
+function mouseHit(
   event: MouseEvent,
   line: (node: HTMLElement) => number | undefined,
   side?: (node: HTMLElement) => DiffSelectionSide | undefined,
-) {
-  hit.line = undefined
-  hit.numberColumn = false
-  hit.side = undefined
+): MouseHit {
+  const path = event.composedPath()
+  let numberColumn = false
+  let value: number | undefined
+  let branch: DiffSelectionSide | undefined
 
-  for (const item of event.composedPath()) {
+  for (const item of path) {
     if (!(item instanceof HTMLElement)) continue
 
-    hit.numberColumn = hit.numberColumn || item.dataset.columnNumber != null
+    numberColumn = numberColumn || item.dataset.columnNumber != null
 
-    // Gutter cells carry the line number only in `data-column-number`.
-    if (hit.line === undefined) hit.line = line(item) ?? parseColumnLine(item)
+    if (value === undefined) value = line(item)
 
-    if (hit.side === undefined && side) hit.side = side(item)
+    if (branch === undefined && side) branch = side(item)
 
-    if (hit.numberColumn && hit.line !== undefined && (side == null || hit.side !== undefined)) break
+    if (numberColumn && value !== undefined && (side == null || branch !== undefined)) break
   }
-}
-
-/** The part of `el` left on screen by the window and every ancestor that clips it. */
-function visibleBounds(el: HTMLElement) {
-  const box = el.getBoundingClientRect()
-
-  const bounds = {
-    top: Math.max(box.top, 0),
-    bottom: Math.min(box.bottom, window.innerHeight),
-    left: box.left,
-    right: box.right,
-  }
-
-  for (let parent = el.parentElement; parent; parent = parent.parentElement) {
-    if (getComputedStyle(parent).overflowY === "visible") continue
-    const clip = parent.getBoundingClientRect()
-    bounds.top = Math.max(bounds.top, clip.top)
-    bounds.bottom = Math.min(bounds.bottom, clip.bottom)
-    bounds.left = Math.max(bounds.left, clip.left)
-    bounds.right = Math.min(bounds.right, clip.right)
-  }
-
-  return bounds
-}
-
-/** The selected text's box, from its first and last glyphs rather than the line boxes the range also covers. */
-function selectionAnchor(range: Range, backward: boolean) {
-  const first = edgeRect(range, false)
-  const last = edgeRect(range, true)
-
-  if (!first || !last) return
 
   return {
-    top: first.top,
-    bottom: last.bottom,
-    start: first.left,
-    end: last.right,
-    single: last.top < first.bottom - first.height / 2,
-    backward,
+    line: value,
+    numberColumn,
+    side: branch,
   }
-}
-
-function edgeRect(range: Range, end: boolean) {
-  const node = end ? range.endContainer : range.startContainer
-  const offset = end ? range.endOffset : range.startOffset
-
-  if (node instanceof Text) {
-    const glyph = new Range()
-    glyph.setStart(node, end ? Math.max(0, offset - 1) : offset)
-    glyph.setEnd(node, end ? offset : Math.min(node.length, offset + 1))
-    const rect = glyph.getBoundingClientRect()
-
-    if (rect.height > 0) return rect
-  }
-
-  const rects = [...range.getClientRects()].filter((rect) => rect.height > 0)
-
-  return end ? rects.at(-1) : rects[0]
 }
 
 function diffMouseSide(node: HTMLElement) {
@@ -887,7 +754,6 @@ function ViewerShell(props: {
   viewer: ReturnType<typeof useFileViewer>
   class: string | undefined
   classList: ComponentProps<"div">["classList"] | undefined
-  onCommentSelection: ((range: SelectedLineRange) => void) | undefined
 }) {
   return (
     <div
@@ -895,7 +761,7 @@ function ViewerShell(props: {
       data-mode={props.mode}
       dir="ltr"
       style={styleVariables}
-      class="relative select-text"
+      class="relative select-text outline-none"
       classList={{
         ...props.classList,
         [props.class ?? ""]: !!props.class,
@@ -921,15 +787,6 @@ function ViewerShell(props: {
       </Show>
       <div ref={(el) => (props.viewer.container = el)} />
       <div ref={(el) => (props.viewer.overlay = el)} class="pointer-events-none absolute inset-0 z-0" />
-      <Show when={props.onCommentSelection}>
-        {(onComment) => (
-          <FileCommentSelection
-            wrapper={props.viewer.wrapper}
-            sample={props.viewer.sampleTextSelection}
-            onComment={(range) => onComment()(range)}
-          />
-        )}
-      </Show>
     </div>
   )
 }
@@ -939,47 +796,95 @@ function ViewerShell(props: {
 // ---------------------------------------------------------------------------
 
 function TextViewer<T>(props: TextFileProps<T>) {
+  let instance: PierreFile<T> | VirtualizedFile<T> | undefined
   let viewer!: Viewer
-  let render!: ViewerRender<PierreFile<T> | VirtualizedFile<T>>
 
   const [local, others] = splitProps(props, textKeys)
 
+  const text = () => {
+    const value = local.file.contents as unknown
+
+    if (typeof value === "string") return value
+
+    if (Array.isArray(value)) return value.join("\n")
+
+    if (value == null) return ""
+
+    // oxlint-disable-next-line no-base-to-string -- file contents cast to unknown, coercion is intentional
+    return String(value)
+  }
+
   const lineCount = () => {
-    const value = local.file.contents
+    const value = text()
     const total = value.split("\n").length - (value.endsWith("\n") ? 1 : 0)
 
     return Math.max(1, total)
   }
 
-  const virtual = createMemo(() => lineCount() > virtualizeLineThreshold)
+  const bytes = createMemo(() => {
+    const value = local.file.contents as unknown
+
+    if (typeof value === "string") return value.length
+
+    if (Array.isArray(value)) {
+      return value.reduce(
+        // oxlint-disable-next-line no-base-to-string -- array parts coerced intentionally
+        (sum, part) => sum + (typeof part === "string" ? part.length + 1 : String(part).length + 1),
+        0,
+      )
+    }
+
+    if (value == null) return 0
+
+    // oxlint-disable-next-line no-base-to-string -- file contents cast to unknown, coercion is intentional
+    return String(value).length
+  })
+
+  const virtual = createMemo(() => bytes() > VIRTUALIZE_BYTES)
 
   const virtuals = createLocalVirtualStrategy(() => viewer.wrapper, virtual)
 
-  // Rows that are not drawn yet cannot show a range; the machine keeps it and the ready callback applies it again.
+  const lineFromMouseEvent = (event: MouseEvent): MouseHit => mouseHit(event, parseLine)
+
   const applySelection = (range: SelectedLineRange | null) => {
-    const current = render.instance()
+    const current = instance
 
-    if (!current) return
+    if (!current) return false
 
-    if (virtual()) return current.setSelectedLines(range)
+    if (virtual()) {
+      current.setSelectedLines(range)
+
+      return true
+    }
 
     const root = viewer.getRoot()
 
-    if (!root) return
+    if (!root) return false
 
     const total = lineCount()
 
-    if (root.querySelectorAll("[data-line]").length < total) return
+    if (root.querySelectorAll("[data-line]").length < total) return false
 
-    if (!range) return current.setSelectedLines(null)
+    if (!range) {
+      current.setSelectedLines(null)
+
+      return true
+    }
 
     const start = Math.min(range.start, range.end)
     const end = Math.max(range.start, range.end)
 
-    if (start < 1 || end > total) return current.setSelectedLines(null)
+    if (start < 1 || end > total) {
+      current.setSelectedLines(null)
 
-    if (!root.querySelector(`[data-line="${start}"]`) || !root.querySelector(`[data-line="${end}"]`))
-      return current.setSelectedLines(null)
+      return true
+    }
+
+    if (!root.querySelector(`[data-line="${start}"]`) || !root.querySelector(`[data-line="${end}"]`)) {
+      current.setSelectedLines(null)
+
+      return true
+    }
 
     const normalized = (() => {
       if (range.endSide != null) return { start: range.start, end: range.end }
@@ -992,90 +897,142 @@ function TextViewer<T>(props: TextFileProps<T>) {
     })()
 
     current.setSelectedLines(normalized)
+
+    return true
   }
 
-  viewer = useFileViewer({
-    enableLineSelection: () => props.enableLineSelection === true,
-    selectedLines: () => local.selectedLines,
-    callbacks: local,
-    lineForElement: parseLine,
-    lineForNode: findFileLineNumber,
-    sideForNode: findCodeSelectionSide,
-    applySelection,
+  const setSelectedLines = (range: SelectedLineRange | null) => {
+    viewer.lastSelection = range
+    applySelection(range)
+  }
+
+  const adapter: ModeAdapter = {
+    lineFromMouseEvent,
+    setSelectedLines,
+    updateSelection: (preserveTextSelection) => {
+      const root = viewer.getRoot()
+
+      if (!root) return
+
+      const selected = readShadowLineSelection({
+        root,
+        lineForNode: findFileLineNumber,
+        sideForNode: findCodeSelectionSide,
+        preserveTextSelection,
+      })
+
+      if (!selected) return
+
+      setSelectedLines(selected.range)
+
+      if (!preserveTextSelection || !selected.text) return
+      restoreShadowTextSelection(root, selected.text)
+    },
+    buildDragSelection: () => {
+      if (viewer.dragStart === undefined || viewer.dragEnd === undefined) return
+
+      return { start: Math.min(viewer.dragStart, viewer.dragEnd), end: Math.max(viewer.dragStart, viewer.dragEnd) }
+    },
+    buildClickSelection: () => {
+      if (viewer.dragStart === undefined) return
+
+      return { start: viewer.dragStart, end: viewer.dragStart }
+    },
+    onDragStart: () => {},
+    onDragMove: () => {},
+    onDragReset: () => {},
+    markCommented: markCommentedFileLines,
+  }
+
+  viewer = useModeViewer(
+    {
+      enableLineSelection: () => props.enableLineSelection === true,
+      selectedLines: () => local.selectedLines,
+      commentedLines: () => local.commentedLines,
+      onLineSelectionEnd: (range) => local.onLineSelectionEnd?.(range),
+    },
+    adapter,
+  )
+
+  const lineCallbacks = createLineCallbacks({
+    viewer,
+    onLineSelected: (range) => local.onLineSelected?.(range),
+    onLineSelectionEnd: (range) => local.onLineSelectionEnd?.(range),
+    onLineNumberSelectionEnd: (range) => local.onLineNumberSelectionEnd?.(range),
   })
 
   const options = createMemo(() => ({
     ...createDefaultOptions<T>("unified"),
     ...others,
-    ...viewer.lineCallbacks,
+    ...lineCallbacks,
   }))
+
+  const notify = () => {
+    notifyRendered({
+      viewer,
+      isReady: (root) => {
+        if (virtual()) return root.querySelector("[data-line]") != null
+
+        return root.querySelectorAll("[data-line]").length >= lineCount()
+      },
+      onReady: () => {
+        applySelection(viewer.lastSelection)
+        viewer.find.refresh({ reset: true })
+        local.onRendered?.()
+      },
+    })
+  }
 
   useSearchHandle({
     search: () => local.search,
     find: viewer.find,
   })
 
-  // Cleanups run in reverse, so the instance is cleaned up before the virtualizer it uses.
-  onCleanup(() => virtuals.cleanup())
+  // -- render instance --
 
-  // An instance keeps the virtualizer and pool it was built with; options and contents update in place.
-  render = useViewerRender({
-    viewer,
-    options,
-    request: () => {
-      const workerPool = getWorkerPool()
+  createEffect(() => {
+    const opts = options()
+    const workerPool = getWorkerPool()
+    const virtualizer = virtuals.get()
 
-      return {
-        spec: {
-          virtualizer: virtuals.get(),
-          workerPool,
-          hunkSeparators: undefined,
-          target: { kind: "text", file: local.file },
-        },
-        pool: readPoolState(workerPool),
-        settleFrames: 0,
-        preserveHeight: false,
-        expectsRows: true,
-      }
-    },
-    create: (spec, opts) =>
-      spec.virtualizer
-        ? new VirtualizedFile<T>(opts, spec.virtualizer, codeMetrics, spec.workerPool)
-        : new PierreFile<T>(opts, spec.workerPool),
-    update: (instance, opts) => {
-      const forceRender = !areOptionsEqual(instance.options, opts)
-      instance.setOptions(opts)
-
-      return forceRender
-    },
-    draw: (instance, spec, forceRender) => {
-      if (spec.target.kind !== "text") return
-      instance.render({ file: spec.target.file, forceRender, lineAnnotations: [], containerWrapper: viewer.container })
-    },
-    isReady: (root) => {
-      if (virtual()) return root.querySelector("[data-line]") != null
-
-      return root.querySelectorAll("[data-line]").length >= lineCount()
-    },
-    annotations: () => local.annotations ?? [],
-    applyAnnotations: (instance) => {
-      instance.setLineAnnotations(local.annotations ?? [])
-      instance.rerender()
-    },
-    commentedLines: () => local.commentedLines ?? [],
-    markCommented: markCommentedFileLines,
-    onRendered: () => local.onRendered?.(),
+    renderViewer({
+      viewer,
+      current: instance,
+      reset: instance !== undefined,
+      create: () =>
+        virtualizer
+          ? new VirtualizedFile<T>(opts, virtualizer, codeMetrics, workerPool)
+          : new PierreFile<T>(opts, workerPool),
+      assign: (value) => {
+        instance = value
+      },
+      draw: (value) => {
+        const contents = text()
+        value.render({
+          file: typeof local.file.contents === "string" ? local.file : { ...local.file, contents },
+          lineAnnotations: [],
+          containerWrapper: viewer.container,
+        })
+      },
+      onReady: notify,
+    })
   })
 
-  return (
-    <ViewerShell
-      mode="text"
-      viewer={viewer}
-      class={local.class}
-      classList={local.classList}
-      onCommentSelection={local.onCommentSelection}
-    />
-  )
+  useAnnotationRerender<LineAnnotation<T>>({
+    viewer,
+    current: () => instance,
+    annotations: () => (local.annotations as LineAnnotation<T>[] | undefined) ?? [],
+  })
+
+  // -- cleanup --
+
+  onCleanup(() => {
+    instance?.cleanUp()
+    instance = undefined
+    virtuals.cleanup()
+  })
+
+  return <ViewerShell mode="text" viewer={viewer} class={local.class} classList={local.classList} />
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,40 +1040,107 @@ function TextViewer<T>(props: TextFileProps<T>) {
 // ---------------------------------------------------------------------------
 
 function DiffViewer<T>(props: DiffFileProps<T>) {
+  let instance: FileDiff<T> | undefined
+  let instanceVirtualizer: Virtualizer | undefined
+  let instanceWorkerPool: ReturnType<typeof getWorkerPool>
+  let instanceVirtualHunkSeparators: FileDiffOptions<T, undefined>["hunkSeparators"] | undefined
+  let instanceFileDiff: FileDiffMetadata | undefined
+  let instanceBefore: FileContents | undefined
+  let instanceAfter: FileContents | undefined
+  let dragSide: DiffSelectionSide | undefined
+  let dragEndSide: DiffSelectionSide | undefined
   let viewer!: Viewer
-  let render!: ViewerRender<FileDiff<T>>
 
   const [local, others] = splitProps(props, diffKeys)
 
   const mobile = createMediaQuery("(max-width: 640px)")
 
-  // Rows outside a virtualized window are not in the DOM yet; keep the range so Pierre applies it when they render.
-  const fixSelection = (range: SelectedLineRange | null) => {
-    const fixed = fixDiffSelection(viewer.getRoot(), range)
+  const lineFromMouseEvent = (event: MouseEvent): MouseHit => mouseHit(event, findDiffLineNumber, diffMouseSide)
 
-    return fixed === null && render.instance() instanceof VirtualizedFileDiff ? range : fixed
-  }
-
-  const applySelection = (range: SelectedLineRange | null) => {
-    const active = render.instance()
+  const setSelectedLines = (range: SelectedLineRange | null, preserve?: { root: ShadowRoot; text: Range }) => {
+    const active = instance
 
     if (!active) return
-    const fixed = fixSelection(range)
 
-    if (fixed !== undefined) active.setSelectedLines(fixed)
+    const fixed = fixDiffSelection(viewer.getRoot(), range)
+
+    if (fixed === undefined) {
+      viewer.lastSelection = range
+
+      return
+    }
+
+    viewer.lastSelection = fixed
+    active.setSelectedLines(fixed)
+    restoreShadowTextSelection(preserve?.root, preserve?.text)
   }
 
-  viewer = useFileViewer({
-    enableLineSelection: () => props.enableLineSelection === true,
-    selectedLines: () => local.selectedLines,
-    callbacks: local,
-    lineForElement: findDiffLineNumber,
-    sideForElement: diffMouseSide,
-    lineForNode: findDiffLineNumber,
-    sideForNode: diffSelectionSide,
-    applySelection,
-    normalize: fixSelection,
-  })
+  const adapter: ModeAdapter = {
+    lineFromMouseEvent,
+    setSelectedLines,
+    updateSelection: (preserveTextSelection) => {
+      const root = viewer.getRoot()
+
+      if (!root) return
+
+      const selected = readShadowLineSelection({
+        root,
+        lineForNode: findDiffLineNumber,
+        sideForNode: diffSelectionSide,
+        preserveTextSelection,
+      })
+
+      if (!selected) return
+
+      if (selected.text) {
+        setSelectedLines(selected.range, { root, text: selected.text })
+
+        return
+      }
+
+      setSelectedLines(selected.range)
+    },
+    buildDragSelection: () => {
+      if (viewer.dragStart === undefined || viewer.dragEnd === undefined) return
+      const selected: SelectedLineRange = { start: viewer.dragStart, end: viewer.dragEnd }
+
+      if (dragSide) selected.side = dragSide
+
+      if (dragEndSide && dragSide && dragEndSide !== dragSide) selected.endSide = dragEndSide
+
+      return selected
+    },
+    buildClickSelection: () => {
+      if (viewer.dragStart === undefined) return
+      const selected: SelectedLineRange = { start: viewer.dragStart, end: viewer.dragStart }
+
+      if (dragSide) selected.side = dragSide
+
+      return selected
+    },
+    onDragStart: (hit) => {
+      dragSide = hit.side
+      dragEndSide = hit.side
+    },
+    onDragMove: (hit) => {
+      dragEndSide = hit.side
+    },
+    onDragReset: () => {
+      dragSide = undefined
+      dragEndSide = undefined
+    },
+    markCommented: markCommentedDiffLines,
+  }
+
+  viewer = useModeViewer(
+    {
+      enableLineSelection: () => props.enableLineSelection === true,
+      selectedLines: () => local.selectedLines,
+      commentedLines: () => local.commentedLines,
+      onLineSelectionEnd: (range) => local.onLineSelectionEnd?.(range),
+    },
+    adapter,
+  )
 
   const virtuals = createSharedVirtualStrategy(
     () => viewer.container,
@@ -1131,8 +1155,8 @@ function DiffViewer<T>(props: DiffFileProps<T>) {
       return Math.max(before.length, after.length) > 500_000
     }
 
-    const before = local.before?.contents ?? ""
-    const after = local.after?.contents ?? ""
+    const before = typeof local.before?.contents === "string" ? local.before.contents : ""
+    const after = typeof local.after?.contents === "string" ? local.after.contents : ""
 
     return Math.max(before.length, after.length) > 500_000
   })
@@ -1143,11 +1167,19 @@ function DiffViewer<T>(props: DiffFileProps<T>) {
     tokenizeMaxLineLength: 1,
   } satisfies Pick<FileDiffOptions<T, undefined>, "lineDiffType" | "maxLineDiffLength" | "tokenizeMaxLineLength">
 
+  const lineCallbacks = createLineCallbacks({
+    viewer,
+    normalize: (range) => fixDiffSelection(viewer.getRoot(), range),
+    onLineSelected: (range) => local.onLineSelected?.(range),
+    onLineSelectionEnd: (range) => local.onLineSelectionEnd?.(range),
+    onLineNumberSelectionEnd: (range) => local.onLineNumberSelectionEnd?.(range),
+  })
+
   const options = createMemo<FileDiffOptions<T, undefined>>(() => {
     const base = {
       ...createDefaultOptions(props.diffStyle),
       ...others,
-      ...viewer.lineCallbacks,
+      ...lineCallbacks,
     }
 
     const perf = large() ? { ...base, ...largeOptions } : base
@@ -1157,132 +1189,140 @@ function DiffViewer<T>(props: DiffFileProps<T>) {
     return { ...perf, disableLineNumbers: props.disableLineNumbers ?? true }
   })
 
+  const notify = (done?: VoidFunction) => {
+    notifyRendered({
+      viewer,
+      isReady: (root) => root.querySelector("[data-line]") != null,
+      settleFrames: 1,
+      onReady: () => {
+        done?.()
+        setSelectedLines(viewer.lastSelection)
+        viewer.find.refresh({ reset: true })
+        local.onRendered?.()
+      },
+    })
+  }
+
   useSearchHandle({
     search: () => local.search,
     find: viewer.find,
   })
 
-  const cacheKey = (contents: string) =>
-    large() ? sampledChecksum(contents) : sampledChecksum(contents, contents.length)
+  // -- render instance --
 
-  const target = (): ViewerTarget => {
-    if (local.fileDiff) return { kind: "diff-patch", fileDiff: local.fileDiff }
+  createEffect(() => {
+    const opts = options()
+    // Worker render options override per-viewer options, including the large-file fallback.
+    const workerPool = getWorkerPool(large() ? "none" : "word-line")
+    const virtualizer = virtuals.get()
+    const beforeContents = typeof local.before?.contents === "string" ? local.before.contents : ""
+    const afterContents = typeof local.after?.contents === "string" ? local.after.contents : ""
+    const done = preserve(viewer)
 
-    if (!local.before || !local.after) return { kind: "diff-empty" }
+    onCleanup(done)
 
-    return {
-      kind: "diff-files",
-      before: { ...local.before, cacheKey: cacheKey(local.before.contents) },
-      after: { ...local.after, cacheKey: cacheKey(local.after.contents) },
+    const cacheKey = (contents: string) => {
+      if (!large()) return sampledChecksum(contents, contents.length)
+
+      return sampledChecksum(contents)
     }
-  }
 
-  // Cleanups run in reverse, so the instance is cleaned up before it releases the shared virtualizer.
-  onCleanup(() => virtuals.cleanup())
+    const before = local.before
+      ? { ...local.before, contents: beforeContents, cacheKey: cacheKey(beforeContents) }
+      : undefined
 
-  // Pierre beta virtualized instances retain their first diff target and resolve separator metrics at construction.
-  // Plain timeline diffs keep the instance as content streams; virtualized viewers reset only when that is unsafe.
-  render = useViewerRender({
-    viewer,
-    options,
-    request: () => {
-      // Worker render options override per-viewer options, including the large-file fallback.
-      const workerPool = getWorkerPool(large() ? "none" : "word-line")
-      const virtualizer = virtuals.get()
-      const next = target()
+    const after = local.after
+      ? { ...local.after, contents: afterContents, cacheKey: cacheKey(afterContents) }
+      : undefined
 
-      return {
-        spec: {
-          virtualizer,
-          workerPool,
-          hunkSeparators: virtualizer ? options().hunkSeparators : undefined,
-          target: next,
-        },
-        pool: readPoolState(workerPool),
-        settleFrames: 1,
-        preserveHeight: true,
-        expectsRows: diffExpectsRows(next, options().expandUnchanged),
-      }
-    },
-    create: (spec, opts) =>
-      spec.virtualizer
-        ? new VirtualizedFileDiff<T>(opts, spec.virtualizer, virtualMetrics, spec.workerPool)
-        : new FileDiff<T>(opts, spec.workerPool),
-    update: (instance, opts) => {
-      const forceRender = !areOptionsEqual(instance.options, opts)
-      instance.setOptions(opts)
+    const targetChanged =
+      local.fileDiff !== undefined
+        ? instanceFileDiff !== local.fileDiff
+        : instanceFileDiff !== undefined ||
+          before === undefined ||
+          after === undefined ||
+          instanceBefore === undefined ||
+          instanceAfter === undefined ||
+          !areFilesEqual(instanceBefore, before) ||
+          !areFilesEqual(instanceAfter, after)
 
-      return forceRender
-    },
-    draw: (instance, spec, forceRender) => {
-      if (spec.target.kind === "diff-patch") {
-        instance.render({
-          fileDiff: spec.target.fileDiff,
+    // Pierre beta virtualized instances retain their first diff target and resolve separator metrics at construction.
+    // Plain timeline diffs can retain the instance as content streams; virtualized viewers reset only when that is unsafe.
+    const reset =
+      instance !== undefined &&
+      (instanceVirtualizer !== virtualizer ||
+        instanceWorkerPool !== workerPool ||
+        (virtualizer !== undefined && (instanceVirtualHunkSeparators !== opts.hunkSeparators || targetChanged)))
+
+    const forceRender = !reset && instance !== undefined && !areOptionsEqual(instance.options, opts)
+
+    renderViewer({
+      viewer,
+      current: instance,
+      reset,
+      create: () =>
+        virtualizer
+          ? new VirtualizedFileDiff<T>(opts, virtualizer, virtualMetrics, workerPool)
+          : new FileDiff<T>(opts, workerPool),
+      update: (value) => value.setOptions(opts),
+      assign: (value) => {
+        instance = value
+        instanceVirtualizer = virtualizer
+        instanceWorkerPool = workerPool
+        instanceVirtualHunkSeparators = virtualizer ? opts.hunkSeparators : undefined
+        instanceFileDiff = local.fileDiff
+        instanceBefore = before
+        instanceAfter = after
+      },
+      draw: (value) => {
+        if (local.fileDiff) {
+          value.render({
+            fileDiff: local.fileDiff,
+            forceRender,
+            lineAnnotations: [],
+            containerWrapper: viewer.container,
+          })
+
+          return
+        }
+
+        if (!before || !after) return
+
+        value.render({
+          oldFile: before,
+          newFile: after,
           forceRender,
           lineAnnotations: [],
           containerWrapper: viewer.container,
         })
-
-        return
-      }
-
-      if (spec.target.kind !== "diff-files") return
-
-      instance.render({
-        oldFile: spec.target.before,
-        newFile: spec.target.after,
-        forceRender,
-        lineAnnotations: [],
-        containerWrapper: viewer.container,
-      })
-    },
-    isReady: (root) => root.querySelector("[data-line]") != null,
-    annotations: () => local.annotations ?? [],
-    applyAnnotations: (instance) => {
-      instance.setLineAnnotations(local.annotations ?? [])
-      instance.rerender()
-    },
-    commentedLines: () => local.commentedLines ?? [],
-    markCommented: markCommentedDiffLines,
-    // A virtualized diff only renders rows near the viewport, so jumping to a selection must scroll it into range.
-    reveal: (instance, spec, range) => {
-      const virtualizer = spec.virtualizer
-
-      if (!(instance instanceof VirtualizedFileDiff) || !virtualizer) return true
-
-      const position = instance.getLinePosition(Math.min(range.start, range.end), range.side)
-      const root = virtualizer.getRoot()
-
-      // Keep the request until the diff has a layout to measure; the next ready draw retries it.
-      if (!position || !root) return false
-
-      const top = virtualizer.getOffsetInScrollContainer(viewer.container) + position.top
-      const scrollTop = virtualizer.getScrollTop()
-      const height = root instanceof Document ? window.innerHeight : root.clientHeight
-
-      if (top < scrollTop || top + position.height > scrollTop + height) virtualizer.scrollTo({ top: top - height / 2 })
-
-      return true
-    },
-    onRendered: () => local.onRendered?.(),
+      },
+      onReady: () => notify(done),
+    })
   })
 
-  createEffect(
-    on(
-      () => local.selectedLines,
-      (range) => render.requestReveal(range ?? undefined),
-    ),
-  )
+  useAnnotationRerender<DiffLineAnnotation<T>>({
+    viewer,
+    current: () => instance,
+    annotations: () => (local.annotations as DiffLineAnnotation<T>[] | undefined) ?? [],
+  })
 
-  return (
-    <ViewerShell
-      mode="diff"
-      viewer={viewer}
-      class={local.class}
-      classList={local.classList}
-      onCommentSelection={local.onCommentSelection}
-    />
-  )
+  // -- cleanup --
+
+  onCleanup(() => {
+    instance?.cleanUp()
+    instance = undefined
+    instanceVirtualizer = undefined
+    instanceWorkerPool = undefined
+    instanceVirtualHunkSeparators = undefined
+    instanceFileDiff = undefined
+    instanceBefore = undefined
+    instanceAfter = undefined
+    virtuals.cleanup()
+    dragSide = undefined
+    dragEndSide = undefined
+  })
+
+  return <ViewerShell mode="diff" viewer={viewer} class={local.class} classList={local.classList} />
 }
 
 // ---------------------------------------------------------------------------

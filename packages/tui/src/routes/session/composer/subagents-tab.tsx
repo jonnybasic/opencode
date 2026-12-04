@@ -12,15 +12,13 @@ import { Locale } from "../../../util/locale"
 import { Keymap } from "../../../context/keymap"
 import { useComposerTab } from "./context"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
-import { ownedJobs, sessionFamily } from "../../../util/session"
+import { sessionFamily } from "../../../util/session"
 
 interface SubagentEntry {
   sessionID: string
   agent: string
   title: string
   status: string
-  // Running jobs in its tree. A subagent stays active while any of them runs.
-  jobs: string[]
   current: boolean
   prefix: string
 }
@@ -44,7 +42,6 @@ export function SubagentsTab(props: { sessionID: string }) {
     const current = session()
     if (!current) return []
 
-    const jobs = data.job.list(data.session.root(current.id))
     const result = sessionFamily<SessionInfo>(data.session.list(), current.id).map(
       ({ session, prefix }): SubagentEntry => {
         const title = withTimestampedFallback(session)
@@ -58,14 +55,13 @@ export function SubagentsTab(props: { sessionID: string }) {
               : "Subagent",
           title: agentMatch ? title.replace(agentMatch[0], "").trim() || title : title,
           status: data.session.status(session.id),
-          jobs: ownedJobs(jobs, session.id, (id) => data.session.get(id)?.parentID).map((job) => job.id),
           current: session.id === route.sessionID,
           prefix,
         }
       },
     )
 
-    return result.filter((entry) => filter.active === (entry.status === "running" || entry.jobs.length > 0))
+    return result.filter((entry) => (filter.active ? entry.status === "running" : entry.status !== "running"))
   })
 
   let selectedSessionID = ""
@@ -126,7 +122,7 @@ export function SubagentsTab(props: { sessionID: string }) {
       hints: () => {
         const entry = selectedEntry()
         return [
-          ...(entry && (entry.status === "running" || entry.jobs.length > 0)
+          ...(entry?.status === "running"
             ? [{ label: "interrupt", shortcut: shortcuts.get("composer.subagent.interrupt") ?? "" }]
             : []),
           {
@@ -192,9 +188,8 @@ export function SubagentsTab(props: { sessionID: string }) {
         group: "Composer",
         run() {
           const entry = selectedEntry()
-          if (!entry) return
-          if (entry.status === "running") void client.api.session.interrupt({ sessionID: entry.sessionID })
-          entry.jobs.forEach((id) => void client.api.experimental.job.cancel({ id }))
+          if (!entry || entry.status !== "running") return
+          void client.api.session.interrupt({ sessionID: entry.sessionID })
         },
       },
     ],

@@ -1,68 +1,53 @@
-import { onCleanup, untrack } from "solid-js"
-import { Predicate } from "effect"
-import { INITIAL_FOCUS_LOCK_STATE, transitionFocusLock, type FocusLockEvent } from "./focus-lock-machine"
+import { onCleanup } from "solid-js"
 
 const FOCUS_LOCK = "opencode:notification-focus"
-
-const DELIVERY_LOCK = "opencode:notification-delivery"
 
 const MAX_CLAIMED = 500
 
 export function createNotificationCoordinator() {
   const locks = typeof navigator === "undefined" ? undefined : navigator.locks
-
   const claimed = new Set<string>()
+  const focus = { pending: false, release: undefined as (() => void) | undefined }
 
-  if (typeof window !== "undefined" && locks) {
-    let focusState = INITIAL_FOCUS_LOCK_STATE
-    const releases = new Map<number, VoidFunction>()
+  const updateFocus = () => {
+    if (typeof document === "undefined" || !document.hasFocus()) {
+      focus.release?.()
 
-    const dispatch = (event: FocusLockEvent) => {
-      const next = transitionFocusLock(focusState, event)
-      focusState = next.state
-      next.effects.forEach((effect) => {
-        const attempt = effect.attempt
-
-        if (effect.type === "lock.release") {
-          releases.get(attempt)?.()
-          releases.delete(attempt)
-
-          return
-        }
-
-        // A shared hold: every focused window keeps it, and an alert's exclusive request fails while any one does.
-        locks
-          .request(
-            FOCUS_LOCK,
-            { mode: "shared" },
-            () =>
-              new Promise<void>((resolve) => {
-                releases.set(attempt, resolve)
-                dispatch({ type: "lock.acquired", attempt })
-              }),
-          )
-          .catch(() => {
-            releases.delete(attempt)
-            dispatch({ type: "lock.failed", attempt })
-          })
-      })
+      return
     }
 
-    const syncFocus = () => dispatch({ type: "focus.changed", focused: document.hasFocus() })
+    if (!locks || focus.pending || focus.release) return
 
-    window.addEventListener("focus", syncFocus)
-    window.addEventListener("blur", syncFocus)
-    document.addEventListener("visibilitychange", syncFocus)
-    syncFocus()
+    focus.pending = true
+    void locks
+      .request(FOCUS_LOCK, { mode: "shared" }, async () => {
+        focus.pending = false
+
+        if (!document.hasFocus()) return
+        await new Promise<void>((resolve) => {
+          focus.release = resolve
+        })
+        focus.release = undefined
+      })
+      .catch(() => {
+        focus.pending = false
+      })
+  }
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("focus", updateFocus)
+    window.addEventListener("blur", updateFocus)
+    document.addEventListener("visibilitychange", updateFocus)
+    updateFocus()
     onCleanup(() => {
-      window.removeEventListener("focus", syncFocus)
-      window.removeEventListener("blur", syncFocus)
-      document.removeEventListener("visibilitychange", syncFocus)
-      dispatch({ type: "disposed" })
+      window.removeEventListener("focus", updateFocus)
+      window.removeEventListener("blur", updateFocus)
+      document.removeEventListener("visibilitychange", updateFocus)
+      focus.release?.()
     })
   }
 
-  const once = async <T>(kind: "sound" | "system", eventID: string, run: () => Promise<T> | void) => {
+  const once = async (kind: "sound" | "system", eventID: string, run: () => Promise<unknown> | void) => {
     const key = `${kind}:${eventID}`
 
     const execute = async () => {
@@ -75,59 +60,18 @@ export function createNotificationCoordinator() {
   }
 
   return {
-    tip(show: () => () => void) {
-      const lifetime = new AbortController()
-
-      const closed = new Promise<void>((resolve) =>
-        lifetime.signal.addEventListener("abort", () => resolve(), { once: true }),
-      )
-
-      let hide: VoidFunction | undefined
-
-      const open = () => {
-        if (hide || lifetime.signal.aborted || !document.hasFocus() || document.hidden) return
-        hide = untrack(show)
-
-        return closed
-      }
-
-      const focus = () => {
-        if (!locks) return void open()
-        void locks
-          .request("opencode:tip", { ifAvailable: true }, (lock) => (lock ? open() : undefined))
-          .catch(() => undefined)
-      }
-
-      // Plain HTTP has no Web Locks. Only its focused window keeps a toast mounted.
-      const blur = () => {
-        if (locks) return
-        hide?.()
-        hide = undefined
-      }
-
-      window.addEventListener("focus", focus, { signal: lifetime.signal })
-      window.addEventListener("blur", blur, { signal: lifetime.signal })
-      onCleanup(() => {
-        lifetime.abort()
-        hide?.()
-      })
-      focus()
-    },
-    sound<T>(eventID: string, run: () => Promise<T> | void) {
+    sound(eventID: string, run: () => Promise<unknown> | void) {
       return once("sound", eventID, run)
     },
-    system<T>(eventID: string, run: () => Promise<T> | void) {
+    system(eventID: string, run: () => Promise<unknown> | void) {
       return once("system", eventID, async () => {
         if (typeof document !== "undefined" && document.hasFocus()) return
 
         if (!locks) return run()
-        // Another alert holding the focus lock must not look like a focused app window.
-        await locks.request(DELIVERY_LOCK, () =>
-          locks.request(FOCUS_LOCK, { mode: "exclusive", ifAvailable: true }, async (lock) => {
-            if (!lock) return
-            await run()
-          }),
-        )
+        await locks.request(FOCUS_LOCK, { mode: "exclusive", ifAvailable: true }, async (lock) => {
+          if (!lock) return
+          await run()
+        })
       })
     },
   }
@@ -140,7 +84,7 @@ function claim(kind: "sound" | "system", eventID: string, claimed: Set<string>) 
     try {
       const storageKey = `opencode:notification-${kind}`
       const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]")
-      const events = Array.isArray(value) ? value.filter(Predicate.isString) : []
+      const events = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 
       if (events.includes(eventID)) {
         claimed.add(eventID)

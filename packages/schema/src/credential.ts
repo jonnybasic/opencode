@@ -14,10 +14,9 @@ export const ID = Schema.String.pipe(
 )
 export type ID = typeof ID.Type
 
-// A login was added, renamed or removed. Every change is to exactly one credential.
 const Updated = ephemeral({
   type: "credential.updated",
-  schema: { integrationID: IntegrationID, credentialID: ID },
+  schema: {},
 })
 const Switched = ephemeral({
   type: "credential.switched",

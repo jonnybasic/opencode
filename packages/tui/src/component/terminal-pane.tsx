@@ -1,12 +1,9 @@
 import { EmbeddedTerminalRenderable, type RGBA } from "@opentui/core"
-import { decodePersistentPtyMessage, persistentPtyFrame } from "@opencode/client/solid"
 import { rgbToOklch, type ResolvedThemeTokens } from "@opencode/theme/tui"
 import { extend, useRenderer } from "@opentui/solid"
-import { Option } from "effect"
 import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { useClient } from "../context/client"
 import { Keymap } from "../context/keymap"
-import { useSessionTerminals } from "../context/session-terminals"
 import { useTheme, useThemes } from "../context/theme"
 import { errorMessage } from "../util/error"
 
@@ -38,7 +35,6 @@ export function TerminalPane(props: {
   const theme = useTheme()
   const themes = useThemes()
   const renderer = useRenderer()
-  const terminals = useSessionTerminals()
   const [failure, setFailure] = createSignal<string>()
   const attachmentID = crypto.randomUUID()
   const stream: StreamItem[] = []
@@ -79,7 +75,7 @@ export function TerminalPane(props: {
       return
     }
     if (!size) return
-    send(persistentPtyFrame(size))
+    send(interactionFrame(size))
   }
 
   createEffect(() => {
@@ -91,10 +87,8 @@ export function TerminalPane(props: {
       pendingInput.push(data)
       return
     }
-    if (size) send(persistentPtyFrame(size, data))
+    if (size) send(interactionFrame(size, data))
   }
-
-  onCleanup(terminals.attachWriter(props.ptyID, sendInput))
 
   const processStream = () => {
     if (disposed || !terminal || !sameSize(canonicalSize, terminalSize)) return
@@ -208,14 +202,21 @@ export function TerminalPane(props: {
         return
       }
       if (typeof event.data !== "string") return
-      const decoded = decodePersistentPtyMessage(event.data)
-      if (Option.isNone(decoded)) return
-      const message = decoded.value
+      const message: unknown = JSON.parse(event.data)
+      if (!message || typeof message !== "object" || !("type" in message)) return
       if (message.type === "exited") {
         exited = true
         return
       }
-      if (message.type === "resized") {
+      if (
+        message.type === "resized" &&
+        "cols" in message &&
+        typeof message.cols === "number" &&
+        "rows" in message &&
+        typeof message.rows === "number" &&
+        "checkpoint" in message &&
+        typeof message.checkpoint === "string"
+      ) {
         enqueue({
           type: "resize",
           size: { cols: message.cols, rows: message.rows },
@@ -227,20 +228,36 @@ export function TerminalPane(props: {
         enqueue({ type: "ready" })
         return
       }
-      if (message.type === "controller_changed") {
+      if (
+        message.type === "controller_changed" &&
+        "attachmentID" in message &&
+        (typeof message.attachmentID === "string" || message.attachmentID === undefined)
+      ) {
         const previous = controller
         controller = message.attachmentID === attachmentID
         if (controller && !previous && restored) interact()
         return
       }
       if (message.type !== "attached") return
-      if (message.inputProtocol !== 1) {
+      if (!("inputProtocol" in message) || message.inputProtocol !== 1) {
         setFailure("Persistent terminal server is out of date; restart OpenCode")
         next.close()
         return
       }
-      enqueue({ type: "resize", size: { cols: message.info.size.cols, rows: message.info.size.rows } })
-      controller = message.role === "controller"
+      if (
+        "info" in message &&
+        message.info &&
+        typeof message.info === "object" &&
+        "size" in message.info &&
+        message.info.size &&
+        typeof message.info.size === "object" &&
+        "cols" in message.info.size &&
+        typeof message.info.size.cols === "number" &&
+        "rows" in message.info.size &&
+        typeof message.info.size.rows === "number"
+      )
+        enqueue({ type: "resize", size: { cols: message.info.size.cols, rows: message.info.size.rows } })
+      controller = "role" in message && message.role === "controller"
       attached = true
     })
     next.addEventListener("error", () => {
@@ -352,14 +369,14 @@ export function terminalPalette(theme: ResolvedThemeTokens, mode: "light" | "dar
 function terminalHue(theme: ResolvedThemeTokens, target: number) {
   const nearest = Object.values(theme.hue)
     .map((scale) => {
-      const color = scale[400]
+      const color = scale[200]
       const [red, green, blue, alpha] = color.toInts()
       const converted = rgbToOklch(red / 255, green / 255, blue / 255)
       return { color, alpha, chroma: converted.c, distance: hueDistance(converted.h, target) }
     })
     .filter((item) => item.alpha > 0 && item.chroma >= 0.03)
     .sort((first, second) => first.distance - second.distance)[0]
-  if (!nearest || nearest.distance > 30) return theme.hue.accent[400]
+  if (!nearest || nearest.distance > 30) return theme.hue.accent[200]
   return nearest.color
 }
 
@@ -374,4 +391,14 @@ function hex(color: RGBA) {
     .slice(0, 3)
     .map((value) => value.toString(16).padStart(2, "0"))
     .join("")}`
+}
+
+function interactionFrame(size: { cols: number; rows: number }, data?: Uint8Array) {
+  const frame = new Uint8Array(5 + (data?.byteLength ?? 0))
+  const view = new DataView(frame.buffer)
+  frame[0] = data ? 1 : 0
+  view.setUint16(1, size.cols)
+  view.setUint16(3, size.rows)
+  if (data) frame.set(data, 5)
+  return frame
 }

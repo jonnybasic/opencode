@@ -129,7 +129,7 @@ export function convertHTMLToMarkdown(html: string) {
     if (last && last !== "\n" && last !== " ") append(" ")
     pendingSpace = false
   }
-  const inline = (value: string, open = false, content = false) => {
+  const inline = (value: string, open = false) => {
     if (open) flushSpace()
     prefixQuote()
     if (pendingIndent) {
@@ -140,11 +140,11 @@ export function convertHTMLToMarkdown(html: string) {
       append("[")
       linkOpen = true
     }
-    append(value, content)
+    append(value)
   }
   const block = () => {
     if (activeLink && linkOpen) {
-      closeLink(activeLink)
+      append(`](${destination(activeLink.href)}${title(activeLink.title)})`)
       linkOpen = false
     }
     pendingSpace = false
@@ -171,15 +171,22 @@ export function convertHTMLToMarkdown(html: string) {
         pendingSpace = true
         continue
       }
-      inline(
-        part
-          .replace(/([\\`*_[\]<>|])/g, "\\$1")
-          .replace(/~/g, "\\~")
-          .replace(/^([#+-])/, "\\$1")
-          .replace(/^(\d+)\./, "$1\\."),
-        true,
-        true,
-      )
+      flushSpace()
+      prefixQuote()
+      if (pendingIndent) {
+        append(pendingIndent)
+        pendingIndent = ""
+      }
+      if (activeLink && !linkOpen) {
+        append("[")
+        linkOpen = true
+      }
+      const escaped = part
+        .replace(/([\\`*_[\]<>|])/g, "\\$1")
+        .replace(/~/g, "\\~")
+        .replace(/^([#+-])/, "\\$1")
+        .replace(/^(\d+)\./, "$1\\.")
+      append(escaped, true)
     }
   }
   const destination = (value: string) => value.replace(/([\\()])/g, "\\$1").replace(/[\t\n\r ]+/g, "%20")
@@ -190,7 +197,6 @@ export function convertHTMLToMarkdown(html: string) {
           .trim()
           .replace(/([\\"])/g, "\\$1")}"`
       : ""
-  const closeLink = (link: NonNullable<Frame["link"]>) => append(`](${destination(link.href)}${title(link.title)})`)
   const inlineMarker = (name: string) => {
     if (name === "strong" || name === "b") return "**"
     if (name === "em" || name === "i") return "*"
@@ -344,7 +350,7 @@ export function convertHTMLToMarkdown(html: string) {
           )
           if (parent) {
             finishCode(activeCode)
-            if (linkOpen) closeLink(activeLink)
+            if (linkOpen) append(`](${destination(activeLink.href)}${title(activeLink.title)})`)
             activeCode = parent.resumedCode
             parent.link = undefined
             parent.linkCode = undefined
@@ -366,7 +372,7 @@ export function convertHTMLToMarkdown(html: string) {
           return
         }
         if (activeLink) {
-          if (linkOpen) closeLink(activeLink)
+          if (linkOpen) append(`](${destination(activeLink.href)}${title(activeLink.title)})`)
           const parent = stack.findLast((candidate) => candidate.link === activeLink)
           if (parent) parent.link = undefined
           activeLink = undefined
@@ -481,7 +487,7 @@ export function convertHTMLToMarkdown(html: string) {
         }
         activeCode = undefined
         finishCode(frame.linkCode)
-        if (frame.link && linkOpen) closeLink(frame.link)
+        if (frame.link && linkOpen) append(`](${destination(frame.link.href)}${title(frame.link.title)})`)
         activeLink = undefined
         linkOpen = false
         activeCode = frame.resumedCode
@@ -524,7 +530,8 @@ export function convertHTMLToMarkdown(html: string) {
       if (name === "a") {
         if (frame.link && (activeLink === frame.link || !activeLink)) {
           activeLink = frame.link
-          if (linkOpen || (last && last !== "\n")) closeLink(frame.link)
+          if (linkOpen || (last && last !== "\n"))
+            append(`](${destination(frame.link.href)}${title(frame.link.title)})`)
           linkOpen = false
           activeLink = undefined
         }

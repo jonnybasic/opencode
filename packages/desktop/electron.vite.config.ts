@@ -1,7 +1,7 @@
 import { defineConfig } from "electron-vite"
 import type { Plugin } from "vite"
-import { pickerPlugin } from "./script/picker"
-import { nodePtyPackage } from "./script/utils"
+import { pickerPlugin } from "./scripts/picker"
+import { nodePtyPackage } from "./scripts/utils"
 
 function resolveChannel() {
   const raw = process.env.OPENCODE_CHANNEL
@@ -14,6 +14,23 @@ function resolveChannel() {
 }
 
 const appPlugin = (await import("@opencode/app/vite")).default
+
+const sentry =
+  process.env.SENTRY_AUTH_TOKEN && process.env.SENTRY_ORG && process.env.SENTRY_PROJECT
+    ? (await import("@sentry/vite-plugin")).sentryVitePlugin({
+        authToken: process.env.SENTRY_AUTH_TOKEN,
+        org: process.env.SENTRY_ORG,
+        project: process.env.SENTRY_PROJECT,
+        telemetry: false,
+        release: {
+          name: process.env.SENTRY_RELEASE ?? process.env.VITE_SENTRY_RELEASE,
+        },
+        sourcemaps: {
+          assets: "./out/renderer/**",
+          filesToDeleteAfterUpload: "./out/renderer/**/*.map",
+        },
+      })
+    : false
 
 // Every module the entry reaches through static imports lands in one chunk. Automatic splitting
 // otherwise fragments the initial graph into ~50 files shared with lazy routes, and each file costs
@@ -50,11 +67,20 @@ export default defineConfig(({ command }) => {
         minify: command === "build",
         rolldownOptions: {
           input: { index: "src/main/index.ts" },
+          // Keep this identical to electron-vite's Node 20.11+ shim. Its regex insertion can
+          // corrupt bundled TypeScript, while an output banner places the shim safely.
           output: {
             format: "es",
             // DesktopPaths resolves resources from the main output directory,
             // including when the lazy desktop entry shares it with other chunks.
             chunkFileNames: "[name]-[hash].js",
+            banner: `
+// -- CommonJS Shims --
+import __cjs_mod__ from 'node:module';
+const __filename = import.meta.filename;
+const __dirname = import.meta.dirname;
+const require = __cjs_mod__.createRequire(import.meta.url);
+`,
           },
         },
         externalizeDeps: {
@@ -71,17 +97,6 @@ export default defineConfig(({ command }) => {
             if (s === "@lydell/node-pty") return nodePtyPkg
 
             return undefined
-          },
-        },
-        {
-          // Rolldown emits its own scoped createRequire runtime for CommonJS dependencies.
-          // electron-vite's post-bundle regex shim injects a top-level `const require` that collides
-          // with bundled ESM modules declaring their own `require` (such as @effect/platform-node).
-          name: "opencode:disable-esm-shim",
-          configResolved(config) {
-            const shim = config.plugins.find((plugin) => plugin.name === "vite:esm-shim")
-
-            if (shim) delete shim.renderChunk
           },
         },
       ],
@@ -112,7 +127,7 @@ export default defineConfig(({ command }) => {
           command === "serve" && process.env.OPENCODE_TEST_ONBOARDING === "1",
         ),
       },
-      plugins: [pickerPlugin(), appPlugin, initialChunk],
+      plugins: [pickerPlugin(), appPlugin, initialChunk, sentry],
       publicDir: "../../../app/public",
       root: "src/renderer",
       build: {

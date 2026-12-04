@@ -110,7 +110,7 @@ index 8f4144d..29a964a 100644
      let result;
      try {
          result = arg0 instanceof CanvasRenderingContext2D;
-@@ -4367,24 +4368,24 @@ module.exports.__wbg_instanceof_CanvasRenderingContext2d_3abbe7ec7af32cae = fun
+@@ -4367,24 +4368,24 @@ module.exports.__wbg_instanceof_CanvasRenderingContext2d_3abbe7ec7af32cae = func
      return ret;
  };
  
@@ -140,7 +140,7 @@ index 8f4144d..29a964a 100644
      let result;
      try {
          result = arg0 instanceof HTMLCanvasElement;
-@@ -4395,93 +4396,93 @@ module.exports.__wbg_instanceof_HtmlCanvasElement_25d964a0dde6717e = function(a
+@@ -4395,93 +4396,93 @@ module.exports.__wbg_instanceof_HtmlCanvasElement_25d964a0dde6717e = function(ar
      return ret;
  };
  

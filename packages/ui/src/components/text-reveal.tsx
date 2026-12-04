@@ -1,23 +1,20 @@
-import { createEffect, createSignal, onCleanup, onMount, untrack } from "solid-js"
-import {
-  createTextRevealState,
-  selectTextRevealEntering,
-  selectTextRevealLeaving,
-  selectTextRevealReady,
-  selectTextRevealSwapping,
-  selectTextRevealTrackWidth,
-  TEXT_REVEAL_READY_TIMEOUT_MS,
-  transitionTextReveal,
-  type TextRevealEffect,
-  type TextRevealEvent,
-} from "./text-reveal-machine"
+import { createEffect, on, onCleanup, onMount } from "solid-js"
+import { createStore } from "solid-js/store"
 
-// A number gets the unit; a string is already a CSS value.
-const css = (value: number | string | undefined, fallback: number, unit: "px" | "ms") => {
-  if (value === undefined) return `${fallback}${unit}`
+const px = (value: number | string | undefined, fallback: number) => {
+  if (typeof value === "number") return `${value}px`
 
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- discriminates this prop's own `number | string` union
-  return typeof value === "number" ? `${value}${unit}` : value
+  if (typeof value === "string") return value
+
+  return `${fallback}px`
+}
+
+const ms = (value: number | string | undefined, fallback: number) => {
+  if (typeof value === "number") return `${value}ms`
+
+  if (typeof value === "string") return value
+
+  return `${fallback}ms`
 }
 
 const pct = (value: number | undefined, fallback: number) => {
@@ -39,125 +36,125 @@ export function TextReveal(props: {
   growOnly?: boolean
   truncate?: boolean
 }) {
-  const [machine, setMachine] = createSignal(createTextRevealState(props.text))
+  const [state, setState] = createStore({
+    cur: props.text,
+    old: undefined as string | undefined,
+    width: "auto",
+    ready: false,
+    swapping: false,
+  })
+
+  const cur = () => state.cur
+  const old = () => state.old
+  const width = () => state.width
+  const ready = () => state.ready
+  const swapping = () => state.swapping
   let inRef: HTMLSpanElement | undefined
   let outRef: HTMLSpanElement | undefined
   let rootRef: HTMLSpanElement | undefined
   let frame: number | undefined
-  let readyTimer: ReturnType<typeof setTimeout> | undefined
 
   const win = () => inRef?.scrollWidth ?? 0
   const wout = () => outRef?.scrollWidth ?? 0
-  const growOnly = () => props.growOnly ?? true
-  // oxlint-disable-next-line anti-slop/no-runtime-typeof -- probing for a browser global; SSR has no frames
-  const animates = typeof requestAnimationFrame === "function"
 
-  const dispatch = (event: TextRevealEvent) => {
-    const next = transitionTextReveal(untrack(machine), event)
+  const widen = (next: number) => {
+    if (next <= 0) return
 
-    // Commit first: the effects measure the text nodes this state renders.
-    if (next.state !== untrack(machine)) setMachine(next.state)
-    next.effects.forEach(run)
-  }
+    if (props.growOnly ?? true) {
+      const prev = Number.parseFloat(width())
 
-  const cancelFrame = () => {
-    if (frame !== undefined) cancelAnimationFrame(frame)
-    frame = undefined
-  }
-
-  const onFrame = (finish: () => void) => {
-    cancelFrame()
-
-    if (!animates) return finish()
-    frame = requestAnimationFrame(() => {
-      frame = undefined
-      finish()
-    })
-  }
-
-  const run = (effect: TextRevealEffect) => {
-    if (effect.type === "measure.entering") {
-      dispatch({ type: "width.measured", widthPx: win(), growOnly: growOnly() })
-
-      return
+      if (Number.isFinite(prev) && next <= prev) return
     }
 
-    if (effect.type === "ready.frame") {
-      onFrame(() => dispatch({ type: "ready.settled", widthPx: win(), growOnly: growOnly() }))
-
-      return
-    }
-
-    if (effect.type === "swap.frame") {
-      onFrame(() => {
-        const widthPx = Math.max(win(), wout())
-        rootRef?.offsetHeight
-        dispatch({ type: "swap.settled", attempt: effect.attempt, widthPx, growOnly: growOnly() })
-      })
-
-      return
-    }
-
-    if (effect.type === "cancel.frame") {
-      cancelFrame()
-
-      return
-    }
-
-    clearTimeout(readyTimer)
-    readyTimer = undefined
+    setState("width", `${next}px`)
   }
 
-  createEffect(() => {
-    const text = props.text
-    untrack(() => dispatch({ type: "text.changed", text }))
-  })
+  createEffect(
+    on(
+      () => props.text,
+      (next, prev) => {
+        if (next === prev) return
+
+        if (typeof next === "string" && typeof prev === "string" && next.startsWith(prev)) {
+          setState("cur", next)
+          widen(win())
+
+          return
+        }
+
+        setState("swapping", true)
+        setState("old", prev)
+        setState("cur", next)
+
+        if (typeof requestAnimationFrame !== "function") {
+          widen(Math.max(win(), wout()))
+          rootRef?.offsetHeight
+          setState("swapping", false)
+
+          return
+        }
+
+        if (frame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame)
+        frame = requestAnimationFrame(() => {
+          widen(Math.max(win(), wout()))
+          rootRef?.offsetHeight
+          setState("swapping", false)
+          frame = undefined
+        })
+      },
+    ),
+  )
 
   onMount(() => {
-    dispatch({ type: "width.measured", widthPx: win(), growOnly: growOnly() })
+    widen(win())
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined
 
-    if (!animates) {
-      dispatch({ type: "ready.settled", widthPx: win(), growOnly: growOnly() })
+    if (typeof requestAnimationFrame !== "function") {
+      setState("ready", true)
 
       return
     }
 
-    readyTimer = setTimeout(
-      () => dispatch({ type: "ready.timed-out", widthPx: win(), growOnly: growOnly() }),
-      TEXT_REVEAL_READY_TIMEOUT_MS,
-    )
-    const fonts = typeof document !== "undefined" ? document.fonts : undefined
-    const settle = () => dispatch({ type: "fonts.settled", widthPx: win(), growOnly: growOnly() })
+    if (!fonts) {
+      requestAnimationFrame(() => setState("ready", true))
 
-    if (!fonts) return settle()
-    void fonts.ready.finally(settle)
+      return
+    }
+
+    void fonts.ready.finally(() => {
+      widen(win())
+      requestAnimationFrame(() => setState("ready", true))
+    })
   })
 
-  onCleanup(() => dispatch({ type: "disposed" }))
+  onCleanup(() => {
+    if (frame === undefined || typeof cancelAnimationFrame !== "function") return
+    cancelAnimationFrame(frame)
+  })
 
   return (
     <span
       ref={rootRef}
       data-component="text-reveal"
-      data-ready={selectTextRevealReady(machine()) ? "true" : "false"}
-      data-swapping={selectTextRevealSwapping(machine()) ? "true" : "false"}
+      data-ready={ready() ? "true" : "false"}
+      data-swapping={swapping() ? "true" : "false"}
       data-truncate={props.truncate ? "true" : "false"}
       class={props.class}
       aria-label={props.text ?? ""}
       style={{
-        "--text-reveal-duration": css(props.duration, 450, "ms"),
+        "--text-reveal-duration": ms(props.duration, 450),
         "--text-reveal-edge": pct(props.edge, 17),
-        "--text-reveal-travel": css(props.travel, 0, "px"),
+        "--text-reveal-travel": px(props.travel, 0),
         "--text-reveal-spring": props.spring ?? "cubic-bezier(0.34, 1.08, 0.64, 1)",
         "--text-reveal-spring-soft": props.springSoft ?? "cubic-bezier(0.34, 1, 0.64, 1)",
       }}
     >
-      <span data-slot="text-reveal-track" style={{ width: selectTextRevealTrackWidth(machine(), props.truncate) }}>
+      <span data-slot="text-reveal-track" style={{ width: props.truncate ? "100%" : width() }}>
         <span data-slot="text-reveal-entering" ref={inRef}>
-          {selectTextRevealEntering(machine())}
+          {cur() ?? "\u00A0"}
         </span>
         <span data-slot="text-reveal-leaving" ref={outRef}>
-          {selectTextRevealLeaving(machine())}
+          {old() ?? "\u00A0"}
         </span>
       </span>
     </span>

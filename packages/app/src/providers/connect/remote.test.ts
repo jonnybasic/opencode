@@ -2,12 +2,14 @@ import { expect, test } from "bun:test"
 import { authServerName } from "./remote"
 
 const contributed = {
-  type: "plugin",
+  type: "extension",
   key: "ssh:production",
-  plugin: "ssh",
-  status: { type: "ready", http: { url: "http://127.0.0.1:4096" } },
-  authenticate: () => false,
+  extension: "ssh",
+  state: "ready",
+  connecting: false,
+  authenticationRequired: false,
   managed: true,
+  http: { url: "http://127.0.0.1:4096" },
 } as const
 
 test("SSH disclosure uses the remote identity even with a loopback proxy", () => {
@@ -37,7 +39,7 @@ test.each([
   },
   {
     name: "WSL",
-    server: { ...contributed, key: "wsl:Ubuntu", plugin: "wsl", displayName: "Ubuntu" } as const,
+    server: { ...contributed, key: "wsl:Ubuntu", extension: "wsl", displayName: "Ubuntu" } as const,
     expected: "Ubuntu",
   },
   {

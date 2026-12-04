@@ -1,14 +1,7 @@
 import type { PresentationFileContent } from "../file-presentation"
-import { createEffect, createMemo, createSignal, Match, on, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
+import { createEffect, createMemo, Match, on, onCleanup, Show, Switch, untrack, type JSX } from "solid-js"
+import { createStore } from "solid-js/store"
 import { useI18n } from "@opencode/ui/context/i18n"
-import {
-  DISPOSED_FILE_MEDIA_EVENT,
-  INITIAL_FILE_MEDIA_STATE,
-  transitionFileMedia,
-  viewFileMedia,
-  type FileMediaEffect,
-  type FileMediaEvent,
-} from "./file-media-machine"
 import {
   dataUrlFromMediaValue,
   hasMediaValue,
@@ -41,9 +34,13 @@ function mediaValue(cfg: FileMediaOptions, mode: "image" | "audio") {
 export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX.Element }) {
   const i18n = useI18n()
 
-  let remote = INITIAL_FILE_MEDIA_STATE
-  const [remoteState, setRemoteState] = createSignal(remote)
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const [remote, setRemote] = createStore<{
+    key?: string
+    loading?: boolean
+    error?: boolean
+    src?: string
+    mime?: string
+  }>({})
 
   const cfg = () => props.media
 
@@ -110,60 +107,87 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
       kind: k,
       path: media.path,
       readFile: media.readFile,
+      onError: media.onError,
     }
   })
-
-  const dispatch = (event: FileMediaEvent) => {
-    const next = transitionFileMedia(remote, event)
-
-    if (next.state === remote) return
-    remote = next.state
-    setRemoteState(remote)
-    next.effects.forEach(run)
-  }
-
-  const run = (effect: FileMediaEffect) => {
-    if (effect.type === "clear-timeout") {
-      clearTimeout(timer)
-      timer = undefined
-
-      return
-    }
-
-    if (effect.type === "arm-timeout") {
-      timer = setTimeout(() => dispatch({ type: "read.timed-out", attempt: effect.attempt }), effect.delayMs)
-
-      return
-    }
-
-    if (effect.type === "notify-error") return untrack(cfg)?.onError?.({ kind: effect.kind })
-
-    const readFile = untrack(request)?.readFile
-
-    // A read that throws synchronously, rejects or returns no data URL all settle as a failed read.
-    void Promise.resolve()
-      .then(() => readFile?.(effect.path))
-      .then(
-        (result) => {
-          const src = dataUrlFromMediaValue(result, effect.kind)
-
-          if (!src) return dispatch({ type: "read.failed", attempt: effect.attempt })
-
-          const mime = effect.kind === "audio" ? normalizeMimeType(result?.mimeType) : undefined
-          dispatch({ type: "read.succeeded", attempt: effect.attempt, media: { src, mime } })
-        },
-        () => dispatch({ type: "read.failed", attempt: effect.attempt }),
-      )
-  }
 
   createEffect(() => {
     const input = request()
-    dispatch({ type: "request.changed", target: input && { key: input.key, kind: input.kind, path: input.path } })
+
+    if (!input) {
+      setRemote({ key: undefined, loading: false, error: false, src: undefined, mime: undefined })
+
+      return
+    }
+
+    let active = true
+
+    // Keep the previous media visible while re-reading the same file (e.g. a vcs
+    // diff refresh); only a key change resets to the loading placeholder.
+    if (untrack(() => remote.key) === input.key) setRemote({ loading: true, error: false })
+    else setRemote({ key: input.key, loading: true, error: false, src: undefined, mime: undefined })
+    void input.readFile(input.path).then(
+      (result) => {
+        if (!active) return
+        const src = dataUrlFromMediaValue(result, input.kind)
+
+        if (!src) {
+          input.onError?.({ kind: input.kind })
+          setRemote({ key: input.key, loading: false, error: true, src: undefined, mime: undefined })
+
+          return
+        }
+
+        setRemote({
+          key: input.key,
+          loading: false,
+          error: false,
+          src,
+          mime: input.kind === "audio" ? normalizeMimeType(result?.mimeType) : undefined,
+        })
+      },
+      () => {
+        if (!active) return
+        input.onError?.({ kind: input.kind })
+        setRemote({ key: input.key, loading: false, error: true, src: undefined, mime: undefined })
+      },
+    )
+
+    onCleanup(() => {
+      active = false
+    })
   })
 
-  onCleanup(() => dispatch(DISPOSED_FILE_MEDIA_EVENT))
+  const src = createMemo(() => {
+    const input = request()
 
-  const view = createMemo(() => viewFileMedia(remoteState(), direct(), request()?.key))
+    if (!input || remote.key !== input.key || remote.error) return direct()
+
+    return direct() ?? remote.src
+  })
+
+  const status = createMemo(() => {
+    if (direct()) return "ready" as const
+    const input = request()
+
+    if (!input) return "idle" as const
+
+    if (remote.key !== input.key || remote.loading) return "loading" as const
+
+    if (remote.error) return "error" as const
+
+    if (src()) return "ready" as const
+
+    return "idle" as const
+  })
+
+  const audioMime = createMemo(() => {
+    const input = request()
+
+    if (!input || remote.key !== input.key) return
+
+    return remote.mime
+  })
 
   const svgSource = createMemo(() => {
     const media = cfg()
@@ -211,7 +235,7 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
     <Switch>
       <Match when={kind() === "image" || kind() === "audio"}>
         <Show
-          when={view().src}
+          when={src()}
           fallback={(() => {
             const media = cfg()
             const k = kind()
@@ -221,30 +245,30 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
 
             if (deleted()) {
               return (
-                <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-v2-text-text-faint">
+                <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-text-weak">
                   {i18n.t("ui.fileMedia.state.removed", { kind: label })}
                 </div>
               )
             }
 
-            if (view().status === "loading") {
+            if (status() === "loading") {
               return (
-                <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-v2-text-text-faint">
+                <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-text-weak">
                   {i18n.t("ui.fileMedia.state.loading", { kind: label })}
                 </div>
               )
             }
 
-            if (view().status === "error") {
+            if (status() === "error") {
               return (
-                <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-v2-text-text-faint">
+                <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-text-weak">
                   {i18n.t("ui.fileMedia.state.error", { kind: label })}
                 </div>
               )
             }
 
             return (
-              <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-v2-text-text-faint">
+              <div class="flex min-h-40 items-center justify-center px-6 py-4 text-center text-text-weak">
                 {i18n.t("ui.fileMedia.state.unavailable", { kind: label })}
               </div>
             )
@@ -261,7 +285,7 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
                   <img
                     src={value()}
                     alt={cfg()?.path}
-                    class="max-h-[60vh] max-w-full rounded border border-v2-border-border-base bg-background-base object-contain"
+                    class="max-h-[60vh] max-w-full rounded border border-border-weak-base bg-background-base object-contain"
                     onLoad={onLoad}
                   />
                 </div>
@@ -271,7 +295,7 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
             return (
               <div class="flex justify-center bg-background-stronger px-6 py-4">
                 <audio class="w-full max-w-xl" controls preload="metadata" onLoadedMetadata={onLoad}>
-                  <source src={value()} type={view().mime} />
+                  <source src={value()} type={audioMime()} />
                 </audio>
               </div>
             )
@@ -291,7 +315,7 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
                     <img
                       src={value()}
                       alt={cfg()?.path}
-                      class="max-h-[60vh] max-w-full rounded border border-v2-border-border-base bg-background-base object-contain"
+                      class="max-h-[60vh] max-w-full rounded border border-border-weak-base bg-background-base object-contain"
                       onLoad={onLoad}
                     />
                   </div>
@@ -303,10 +327,10 @@ export function FileMedia(props: { media?: FileMediaOptions; fallback: () => JSX
       </Match>
       <Match when={isBinary()}>
         <div class="flex min-h-56 flex-col items-center justify-center gap-2 px-6 py-10 text-center">
-          <div class="text-14-semibold text-v2-text-text-base">
+          <div class="text-14-semibold text-text-strong">
             {cfg()?.path?.split("/").pop() ?? i18n.t("ui.fileMedia.binary.title")}
           </div>
-          <div class="text-14-regular text-v2-text-text-faint">
+          <div class="text-14-regular text-text-weak">
             {(() => {
               const path = cfg()?.path
 

@@ -17,8 +17,6 @@ export default {
   title: "UI/Loader",
   id: "ui-loader",
   component: Loader,
-  args: { size: 16 },
-  argTypes: { size: { control: { type: "range", min: 8, max: 32, step: 1 } } },
   tags: ["autodocs"],
   parameters: {
     docs: {
@@ -30,14 +28,14 @@ export default {
 }
 
 export const Basic = {
-  render: (props: { size: number }) => <Loader width={props.size} height={props.size} />,
+  render: () => <Loader />,
 }
 
 export const Sizes = {
-  render: (props: { size: number }) => (
+  render: () => (
     <div style={{ display: "flex", gap: "16px", "align-items": "center" }}>
       <Loader width={12} height={12} />
-      <Loader width={props.size} height={props.size} />
+      <Loader />
       <Loader width={24} height={24} />
     </div>
   ),

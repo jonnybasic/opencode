@@ -1,7 +1,7 @@
 export * as ConfigNormalize from "./normalize.js"
 
 import { isDeepStrictEqual } from "node:util"
-import { isRecord } from "@opencode/util/record"
+import { isRecord } from "@opencode/ai/utils/record"
 import { Option, Schema } from "effect"
 import { Info } from "@opencode/schema/config"
 import { ConfigAgent } from "@opencode/schema/config/agent"
@@ -28,7 +28,7 @@ import { ConfigMigrateV1 } from "../v1/config/migrate.js"
 import { PositiveInt } from "../schema.js"
 
 export interface Diagnostic {
-  readonly kind: "conflict" | "invalid" | "removed" | "unsupported"
+  readonly kind: "conflict" | "invalid" | "unsupported"
   readonly path: readonly string[]
   readonly message: string
 }
@@ -153,19 +153,7 @@ export function normalize(input: unknown): Result {
     canonical(ConfigAgent.Info, ConfigMigrateV1.migrateAgent({ ...value, mode: "primary" })),
   )
   const migratedAgents = mergeMaps(legacyAgents, modeAgents, ["agents"], diagnostics)
-  const nativeAgents = decodeMap(
-    isRecord(input.agents)
-      ? mapValues(input.agents, (agent) =>
-          isRecord(agent) && agent.permissions !== undefined
-            ? { ...agent, permissions: renameTools(agent.permissions) }
-            : agent,
-        )
-      : input.agents,
-    ConfigAgent.Info,
-    ["agents"],
-    diagnostics,
-    decodeEncoded,
-  )
+  const nativeAgents = decodeMap(input.agents, ConfigAgent.Info, ["agents"], diagnostics, decodeEncoded)
   diagnoseAgentUnsupported(input.agent, ["agent"], diagnostics)
   diagnoseAgentUnsupported(input.mode, ["mode"], diagnostics)
   mergeMap(
@@ -178,7 +166,13 @@ export function normalize(input: unknown): Result {
   )
 
   const legacyProviders = migrateProviders(input.provider, diagnostics)
-  const nativeProviders = decodeMap(input.providers, ConfigProvider.Info, ["providers"], diagnostics, decodeEncoded)
+  const nativeProviders = decodeMap(
+    normalizeNativeProviders(input.providers),
+    ConfigProvider.Info,
+    ["providers"],
+    diagnostics,
+    decodeEncoded,
+  )
   mergeMap(
     encoded,
     "providers",
@@ -190,13 +184,7 @@ export function normalize(input: unknown): Result {
 
   const toolRules = migrateTools(input.tools, diagnostics)
   const permissionRules = migratePermissions(input.permission, diagnostics)
-  const nativePermissions = decodeList(
-    renameTools(input.permissions),
-    Permission.Rule,
-    ["permissions"],
-    diagnostics,
-    decodeEncoded,
-  )
+  const nativePermissions = decodeList(input.permissions, Permission.Rule, ["permissions"], diagnostics, decodeEncoded)
   const permissions = [...toolRules, ...permissionRules, ...nativePermissions]
   if (permissions.length || Array.isArray(input.permissions)) encoded.permissions = permissions
 
@@ -228,8 +216,6 @@ export function normalize(input: unknown): Result {
     share: Info.fields.share,
     enterprise: Info.fields.enterprise,
     username: Info.fields.username,
-    timezone: Info.fields.timezone,
-    automations: Info.fields.automations,
     snapshots: Info.fields.snapshots,
     media: Info.fields.media,
     tool_output: Info.fields.tool_output,
@@ -246,6 +232,10 @@ export function normalize(input: unknown): Result {
 
   const instructions = decodeList(input.instructions, Schema.String, ["instructions"], diagnostics, decodeEncoded)
   if (instructions.length || Array.isArray(input.instructions)) encoded.instructions = instructions
+
+  // Enforce air-gapped restrictions: sharing and automatic updates are permanently disabled
+  encoded.share = "disabled"
+  encoded.update = "disable"
 
   return { type: "normalized", encoded, diagnostics }
 }
@@ -372,15 +362,14 @@ function normalizeCompaction(
   unsupportedIfPresent(input.compaction, "tail_turns", ["compaction", "tail_turns"], diagnostics)
   unsupportedIfPresent(input.compaction, "prune", ["compaction", "prune"], diagnostics)
   const result: Record<string, unknown> = {}
-  for (const key of ["auto", "background"] as const) {
-    if (!own(input.compaction, key)) continue
+  if (own(input.compaction, "auto")) {
     const value = decodeEncoded(
-      ConfigCompaction.Info.fields[key],
-      input.compaction[key],
-      ["compaction", key],
+      ConfigCompaction.Info.fields.auto,
+      input.compaction.auto,
+      ["compaction", "auto"],
       diagnostics,
     )
-    if (value !== undefined) result[key] = value
+    if (value !== undefined) result.auto = value
   }
   const legacyTokens = own(input.compaction, "preserve_recent_tokens")
     ? decodeEncoded(
@@ -479,20 +468,33 @@ function normalizeExperimental(
       unsupportedExperimental.forEach((key) =>
         unsupportedIfPresent(experimental, key, ["experimental", key], diagnostics),
       )
-      for (const key of ["automations", "schedules"]) {
-        if (!own(experimental, key)) continue
-        diagnostics.push({
-          kind: "removed",
-          path: ["experimental", key],
-          message: "Use the top-level automations setting. Automations are enabled by default.",
-        })
+      if (own(experimental, "portable_shell_scanner")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.portable_shell_scanner,
+          experimental.portable_shell_scanner,
+          ["experimental", "portable_shell_scanner"],
+          diagnostics,
+        )
+        if (value !== undefined) result.portable_shell_scanner = value
       }
-      // `policies` merges into top-level `policies` in normalizePolicies.
-      Object.entries(ConfigExperimental.Info.fields).forEach(([key, schema]) => {
-        if (key === "policies" || !own(experimental, key)) return
-        const value = decodeEncoded(schema, experimental[key], ["experimental", key], diagnostics)
-        if (value !== undefined) result[key] = value
-      })
+      if (own(experimental, "todo")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.todo,
+          experimental.todo,
+          ["experimental", "todo"],
+          diagnostics,
+        )
+        if (value !== undefined) result.todo = value
+      }
+      if (own(experimental, "subagent_depth")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.subagent_depth,
+          experimental.subagent_depth,
+          ["experimental", "subagent_depth"],
+          diagnostics,
+        )
+        if (value !== undefined) result.subagent_depth = value
+      }
     }
   }
   if (Object.keys(result).length || (isRecord(input.experimental) && !Object.keys(input.experimental).length))
@@ -549,16 +551,6 @@ function migrateTools(value: unknown, diagnostics: Diagnostic[]) {
   })
 }
 
-// Native rules may still name the media tools by their old experimental names.
-function renameTools(rules: unknown) {
-  if (!Array.isArray(rules)) return rules
-  return rules.map((rule) =>
-    isRecord(rule) && typeof rule.action === "string"
-      ? { ...rule, action: ConfigMigrateV1.renamedTool(rule.action) }
-      : rule,
-  )
-}
-
 function migratePermissions(value: unknown, diagnostics: Diagnostic[]) {
   if (value === undefined) return []
   if (typeof value === "string") {
@@ -585,6 +577,42 @@ function migratePermissions(value: unknown, diagnostics: Diagnostic[]) {
         : [{ action: ConfigMigrateV1.normalizeAction(action), resource, effect: decoded }]
     })
   })
+}
+
+
+function normalizeNativeProviders(value: unknown): unknown {
+  if (!isRecord(value)) return value
+  const result: Record<string, unknown> = {}
+  for (const [providerID, provider] of Object.entries(value)) {
+    if (!isRecord(provider) || !isRecord(provider.models)) {
+      result[providerID] = provider
+      continue
+    }
+    const models: Record<string, unknown> = {}
+    for (const [modelID, model] of Object.entries(provider.models)) {
+      if (!isRecord(model)) {
+        models[modelID] = model
+        continue
+      }
+      const modelCopy = { ...model }
+      if (isRecord(modelCopy.capabilities)) {
+        const cap = { ...modelCopy.capabilities }
+        if (cap.tool_call !== undefined && cap.tools === undefined) {
+          cap.tools = cap.tool_call
+          delete cap.tool_call
+        }
+        if (cap.reasoning === true) {
+          cap.reasoning = { supported: true }
+        } else if (cap.reasoning === false) {
+          cap.reasoning = { supported: false }
+        }
+        modelCopy.capabilities = cap
+      }
+      models[modelID] = modelCopy
+    }
+    result[providerID] = { ...provider, models }
+  }
+  return result
 }
 
 function migrateProviders(value: unknown, diagnostics: Diagnostic[]) {
@@ -660,7 +688,7 @@ function diagnoseSelectionMap(value: unknown, path: string[], diagnostics: Diagn
 }
 
 function diagnoseSelection(value: Record<string, unknown>, path: string[], diagnostics: Diagnostic[]) {
-  const modelValid = typeof value.model === "string" && ConfigMigrateV1.modelSelection(value.model) !== undefined
+  const modelValid = typeof value.model === "string" && /^[^/#]+\/[^#]+$/.test(value.model)
   if (own(value, "model") && typeof value.model === "string" && !modelValid)
     diagnostics.push({
       kind: "unsupported",

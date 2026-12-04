@@ -1,33 +1,17 @@
 import { Icon, type IconProps } from "@opencode/ui/icon"
-import { Toast, showToast, type ToastOptions } from "@opencode/ui/toast"
-import { createEffect, type JSX } from "solid-js"
-import { Predicate } from "effect"
-import { useLanguage } from "@/runtime/i18n/language"
-import { acknowledgeLocalStorageNotice, localStorageNoticePending } from "@/runtime/persistence/storage"
+import { Toast, showToast, toaster, type ToastOptions } from "@opencode/ui/toast"
+import type { JSX } from "solid-js"
 
 type AppToastOptions = Omit<ToastOptions, "icon"> & {
   icon?: IconProps["name"]
 }
 
 export function ToastRegion() {
-  const language = useLanguage()
-
-  // A write can fail before this region mounts, so the notice waits in storage state until shown once.
-  createEffect(() => {
-    if (!localStorageNoticePending()) return
-    acknowledgeLocalStorageNotice()
-    showAppToast({
-      variant: "error",
-      title: language.t("toast.storage.writeFailed.title"),
-      description: language.t("toast.storage.writeFailed.description"),
-    })
-  })
-
   return <Toast.Region />
 }
 
 function showAppToast(options: AppToastOptions | string) {
-  if (Predicate.isString(options)) return showToast(options)
+  if (typeof options === "string") return showToast(options)
 
   return showToast({
     ...options,
@@ -41,13 +25,15 @@ function showAppToast(options: AppToastOptions | string) {
 
 export { showAppToast as showToast }
 
+export function dismissToast(toastId: number) {
+  return toaster.dismiss(toastId)
+}
+
 function resolveIcon(icon: IconProps["name"] | undefined, variant: ToastOptions["variant"]) {
   const name = icon ?? (variant === "success" ? "check" : undefined)
 
   if (!name) return undefined
 
-  // SAFETY: Solid resolves a function child as a JSX accessor under the toast's render owner, not this imperative
-  // call site, so the accessor stands in for the element.
-  // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- see SAFETY above
+  // Solid resolves JSX accessors under the toast's render owner, not this imperative call site.
   return (() => <Icon name={name} />) as unknown as JSX.Element
 }

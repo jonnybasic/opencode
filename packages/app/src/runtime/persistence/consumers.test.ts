@@ -1,14 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
-import { WorkspaceOnboardingSchema } from "@/new-session/view"
-import { ProviderTipSchema } from "@/providers/connect/tip"
+import { WorkspaceOnboardingSchema, ProviderTipSchema, WorkspaceTipSchema } from "@/new-session/view"
 import { ModelSelectionSchema } from "@/providers/models/selection"
 import { Persistence } from "@/runtime/persistence/schema"
 import { FileViewsSchema } from "@/workspaces/files/view-cache"
 import { languageSchema } from "@/runtime/i18n/language"
 import { HomeServersSchema } from "@/home/projects/controller"
 import { ModelProvidersSchema } from "@/settings/models/models"
-import { ProjectState, VcsState } from "@/runtime/server/persistence"
+import { IconState, ProjectState, VcsState } from "@/runtime/server/persistence"
 
 function stored<S extends Schema.ConstraintCodec<object, unknown>>(
   name: string,
@@ -43,6 +42,7 @@ describe("persisted consumer schemas", () => {
       [{ dismissedAt: Infinity }, { dismissedAt: 0 }],
       [{ dismissedAt: 123 }, { dismissedAt: 123 }],
     ]),
+    stored("workspace tip", WorkspaceTipSchema, { dismissedAt: 0 }, [[{ dismissedAt: 123 }, { dismissedAt: 123 }]]),
     stored("home server collapse", HomeServersSchema, { collapsed: {} }, collapsed),
     stored("model provider collapse", ModelProvidersSchema, { collapsed: {} }, collapsed),
     stored("VCS cache", VcsState, { value: undefined }, [
@@ -78,6 +78,13 @@ describe("persisted consumer schemas", () => {
         },
       ],
     ]),
+    stored("icon cache", IconState, { value: undefined }, [
+      [{}, { value: undefined }],
+      [{ value: 42 }, { value: undefined }],
+      [{ value: null }, { value: undefined }],
+      [{ value: "" }, { value: "" }],
+      [{ value: "data:image/png;base64,abc" }, { value: "data:image/png;base64,abc" }],
+    ]),
   ])("$name defaults missing or invalid values and round-trips valid ones", (row) => {
     row.cases.forEach(([input, expected]) => {
       const value = row.decode(input)
@@ -92,40 +99,24 @@ describe("persisted consumer schemas", () => {
     expect(decode({ session: {}, pick: { session1: { agent: "plan" } } })).toEqual({ session: {} })
   })
 
-  test("model selection reads saved model and variant pairs as choices and drops a variant without a model", () => {
-    const codec = Persistence.withInitial(ModelSelectionSchema, { session: {} })
-    const decode = Schema.decodeUnknownSync(codec)
-    const model = { providerID: "provider", modelID: "model" }
-
-    const state = decode({
+  test("model selection validates nested model keys and preserves explicit null variants", () => {
+    const state = Schema.decodeUnknownSync(Persistence.withInitial(ModelSelectionSchema, { session: {} }))({
       session: {
-        named: { agent: "build", model: { ...model, variant: "low" }, variant: "high" },
-        explicitDefault: { agent: "build", model, variant: null, choices: { plan: { model, variant: null } } },
-        inherited: { model, choices: { plan: { variant: "high" }, build: { model } } },
-        orphan: { agent: "build", variant: null },
+        good: { agent: "build", model: { providerID: "provider", modelID: "model", variant: "high" }, variant: null },
         partial: { agent: "plan", model: { providerID: "provider", modelID: 42 }, variant: false },
-        current: { agent: "plan", choice: { ...model, variant: { type: "named", value: "high" } } },
         invalid: "build",
       },
     })
 
-    expect(state.session).toEqual({
-      named: { agent: "build", choice: { ...model, variant: { type: "named", value: "high" } } },
-      explicitDefault: {
-        agent: "build",
-        choice: { ...model, variant: { type: "default" } },
-        choices: { plan: { ...model, variant: { type: "default" } } },
-      },
-      inherited: {
-        choice: { ...model, variant: { type: "inherit" } },
-        choices: { plan: undefined, build: { ...model, variant: { type: "inherit" } } },
-      },
-      orphan: { agent: "build" },
-      partial: { agent: "plan" },
-      current: { agent: "plan", choice: { ...model, variant: { type: "named", value: "high" } } },
-      invalid: undefined,
+    expect(state.session.good).toEqual({
+      agent: "build",
+      model: { providerID: "provider", modelID: "model", variant: "high" },
+      variant: null,
     })
-    expect(decode(Schema.encodeUnknownSync(codec)(state))).toEqual(state)
+    expect(state.session.partial?.agent).toBe("plan")
+    expect(state.session.partial?.model).toBeUndefined()
+    expect(state.session.partial?.variant).toBeUndefined()
+    expect(state.session.invalid).toBeUndefined()
   })
 
   test("file views validate scroll positions and line sides independently", () => {

@@ -1,8 +1,14 @@
 import { Context } from "effect"
 import { MediaClient } from "./media-client.js"
-import type { SpeechEvent, SpeechRequest, SpeechResponse } from "./speech.js"
+import {
+  SpeechTimestampsEvent,
+  SpeechFinishEvent,
+  type SpeechEvent,
+  type SpeechRequestFor,
+  type SpeechResponse,
+} from "./speech.js"
 
-export type Interface = MediaClient.Interface<SpeechRequest, SpeechEvent, SpeechResponse>
+export type Interface = MediaClient.Interface<SpeechRequestFor, SpeechEvent, SpeechResponse>
 
 export class SpeechClientService extends Context.Service<SpeechClientService, Interface>()("@opencode/SpeechClient") {}
 export const Service = SpeechClientService
@@ -13,13 +19,13 @@ export const SpeechClient = {
   ...MediaClient.make(Service, {
     modality: "speech",
     responseEvents: (response: SpeechResponse) => [
-      ...(response.timestamps === undefined ? [] : [{ type: "timestamps" as const, items: response.timestamps }]),
-      {
-        type: "finish" as const,
+      ...(response.timestamps === undefined ? [] : [SpeechTimestampsEvent.make({ items: response.timestamps })]),
+      SpeechFinishEvent.make({
         audio: response.audio,
         usage: response.usage,
+        notices: response.notices,
         providerMetadata: response.providerMetadata,
-      },
+      }),
     ],
   }),
 } as const

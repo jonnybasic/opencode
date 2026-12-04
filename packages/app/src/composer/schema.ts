@@ -2,7 +2,6 @@ import { Schema, SchemaGetter, Struct } from "effect"
 import { checksum } from "@opencode/util/encode"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { Skill } from "@opencode/schema/skill"
-import { Session } from "@opencode/schema/session"
 import { Persistence } from "@/runtime/persistence/schema"
 import { FileSelection, SelectedLineRange } from "@/workspaces/files/types"
 
@@ -59,14 +58,6 @@ export const SkillPart = Persistence.struct({
 })
 
 export type SkillPart = typeof SkillPart.Type
-
-export const SessionPart = Persistence.struct({
-  type: Schema.Literal("session"),
-  ...PartBase,
-  id: Session.ID,
-})
-
-export type SessionPart = typeof SessionPart.Type
 
 const ImageFields = {
   type: Schema.Literal("image"),
@@ -130,7 +121,6 @@ export const ContentPart = Schema.Union([
   FileAttachmentPart,
   AgentPart,
   SkillPart,
-  SessionPart,
   ImageAttachmentPart,
   PathAttachmentPart,
 ])
@@ -168,8 +158,6 @@ const NoteFields = {
   type: Schema.Literal("note"),
   origin: Schema.String,
   label: Schema.String,
-  title: Persistence.optional(Schema.String),
-  subtitle: Persistence.optional(Schema.String),
   icon: Schema.String,
   subject: Schema.String,
   href: Persistence.optional(Schema.String),
@@ -177,7 +165,7 @@ const NoteFields = {
   comment: Schema.String,
 }
 
-/** A plugin's comment on something other than workspace lines, as sent in message metadata. */
+/** An extension's comment on something other than workspace lines, as sent in message metadata. */
 export const NoteComment = Persistence.struct(NoteFields)
 
 export type NoteComment = typeof NoteComment.Type
@@ -186,58 +174,15 @@ export const NoteContextItem = Persistence.struct({ ...NoteFields, commentID: Sc
 
 export type NoteContextItem = typeof NoteContextItem.Type
 
-/** Where text quoted from outside the timeline came from, such as a plugin's terminal. */
-export const QuoteSource = Persistence.struct({
-  label: Schema.String,
-  icon: Schema.String,
-  subject: Schema.String,
-})
-
-export type QuoteSource = typeof QuoteSource.Type
-
-/** Timeline coordinates kept only with the app's draft, never in quote metadata. */
-export const TimelineQuoteSource = Persistence.array(
-  Persistence.struct({
-    partID: Schema.String,
-    revealID: Schema.String,
-    body: Persistence.optional(Schema.String),
-    shadow: Persistence.optional(Persistence.struct({ host: Schema.Number, line: Schema.String })),
-    start: Schema.Number,
-    end: Schema.Number,
-    text: Schema.String,
-  }),
-)
-
-export type TimelineQuoteSource = typeof TimelineQuoteSource.Type
-
-const QuoteFields = {
-  type: Schema.Literal("quote"),
-  text: Schema.String,
-  comment: Persistence.optional(Schema.String),
-  source: Persistence.optional(QuoteSource),
-}
-
-/**
- * Plain text the user quoted, with an optional comment, as sent in message metadata. Without a source it was quoted
- * from the session timeline.
- */
-export const QuoteComment = Persistence.struct(QuoteFields)
-
-export type QuoteComment = typeof QuoteComment.Type
-
-export const QuoteContextItem = Persistence.struct({ ...QuoteFields, commentID: Schema.String })
-
-export type QuoteContextItem = typeof QuoteContextItem.Type
-
-export type ContextItem = FileContextItem | NoteContextItem | QuoteContextItem
+export type ContextItem = FileContextItem | NoteContextItem
 
 /** A note's live part names state inside the app process that attached it; anything that may outlive it drops it. */
 export function durableNote<Note extends NoteComment>(note: Note) {
   return Struct.omit(note, ["live"])
 }
 
-// Legacy data: desktop builds before plugin notes stored browser element comments as their own type, in drafts
-// and in message metadata. They read as the browser plugin's note, without the element ref of their process.
+// Legacy data: desktop builds before extension notes stored browser element comments as their own type, in drafts
+// and in message metadata. They read as the browser extension's note, without the element ref of their process.
 const LegacyBrowserComment = Persistence.struct({
   type: Schema.Literal("browser"),
   tabID: Schema.String,
@@ -287,8 +232,6 @@ function legacyBrowserNote(item: typeof LegacyBrowserComment.Type): NoteComment 
 
 export function contextItemKey(item: ContextItem) {
   if (item.type === "note") return `note:${item.origin}:c=${item.commentID}`
-
-  if (item.type === "quote") return `quote:c=${item.commentID}`
   const key = `${item.type}:${item.path}:${item.selection?.startLine}:${item.selection?.endLine}`
 
   if (item.commentID) return `${key}:c=${item.commentID}`
@@ -318,16 +261,6 @@ const NoteContextEntry = Schema.Struct({
   }),
 )
 
-const QuoteContextEntry = Schema.Struct({
-  ...QuoteContextItem.fields,
-  key: Persistence.optional(Schema.String),
-}).pipe(
-  Schema.decodeTo(Persistence.struct({ ...QuoteContextItem.fields, key: Schema.String }).pipe(Schema.toType), {
-    decode: SchemaGetter.transform((item) => ({ ...item, key: contextItemKey(item) })),
-    encode: SchemaGetter.transform((item) => item),
-  }),
-)
-
 const LegacyBrowserContextEntry = Schema.Struct({
   ...LegacyBrowserComment.fields,
   commentID: Schema.String,
@@ -343,7 +276,7 @@ const LegacyBrowserContextEntry = Schema.Struct({
   }),
 )
 
-const ContextEntry = Schema.Union([FileContextEntry, NoteContextEntry, QuoteContextEntry, LegacyBrowserContextEntry])
+const ContextEntry = Schema.Union([FileContextEntry, NoteContextEntry, LegacyBrowserContextEntry])
 
 export const DEFAULT_PROMPT: Prompt = [{ type: "text", content: "", start: 0, end: 0 }]
 
@@ -366,10 +299,16 @@ export const ComposerStore = Persistence.struct({
   ),
   model: Persistence.optional(PromptModel),
   mode: Persistence.optional(Schema.Literals(["normal", "shell"])),
-  // A retry stored before it carried its payload's fingerprint cannot prove its payload, so it reads as none.
-  retry: Persistence.optional(Schema.Struct({ id: SessionMessage.ID, fingerprint: Schema.NonEmptyString })),
+  retry: Persistence.optional(
+    Schema.Struct({
+      id: SessionMessage.ID,
+      agent: Schema.String,
+      providerID: Schema.String,
+      modelID: Schema.String,
+      variant: Persistence.optional(Schema.String),
+    }),
+  ),
   context: Persistence.struct({ items: Persistence.array(ContextEntry) }),
-  quoteSources: Persistence.optional(Persistence.record(Schema.UndefinedOr(TimelineQuoteSource))),
 })
 
 export type ComposerStore = typeof ComposerStore.Type
@@ -385,7 +324,7 @@ export const LineComment = Persistence.struct({
 export type LineComment = typeof LineComment.Type
 
 export const CommentStore = Persistence.struct({
-  comments: Schema.Record(Schema.String, Persistence.entry(Persistence.array(LineComment))),
+  comments: Schema.Record(Schema.String, Schema.mutableKey(Persistence.array(LineComment))),
 })
 
 export type CommentStore = typeof CommentStore.Type

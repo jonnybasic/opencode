@@ -1,41 +1,46 @@
-import { createSignal, onCleanup, onMount, untrack } from "solid-js"
+import { onCleanup, onMount } from "solid-js"
+import { createStore } from "solid-js/store"
 import { makeEventListener } from "@solid-primitives/event-listener"
-import { createSizingState, isSizingActive, transitionSizing, type SizingEvent } from "./sizing-machine"
 
 export const createSizing = () => {
-  const [state, setState] = createSignal(createSizingState())
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const [state, setState] = createStore({ active: false })
+  let t: number | undefined
 
-  const dispatch = (event: SizingEvent) => {
-    const prev = untrack(state)
-    const result = transitionSizing(prev, event)
+  const stop = () => {
+    if (t !== undefined) {
+      clearTimeout(t)
+      t = undefined
+    }
 
-    if (result.state !== prev) setState(result.state)
-    result.effects.forEach((effect) => {
-      clearTimeout(timer)
-      timer = undefined
+    setState("active", false)
+  }
 
-      if (effect.type === "cancel-settle") return
-      timer = setTimeout(() => dispatch({ type: "settle.due", attempt: effect.attempt }), effect.delayMs)
-    })
+  const start = () => {
+    if (t !== undefined) {
+      clearTimeout(t)
+      t = undefined
+    }
+
+    setState("active", true)
   }
 
   onMount(() => {
-    makeEventListener(window, "pointerup", () => dispatch({ type: "pointer.up" }))
-    makeEventListener(window, "pointercancel", () => dispatch({ type: "pointer.up" }))
-    makeEventListener(window, "blur", () => dispatch({ type: "reset" }))
+    makeEventListener(window, "pointerup", stop)
+    makeEventListener(window, "pointercancel", stop)
+    makeEventListener(window, "blur", stop)
   })
 
-  onCleanup(() => dispatch({ type: "reset" }))
+  onCleanup(() => {
+    if (t !== undefined) clearTimeout(t)
+  })
 
   return {
-    active: () => isSizingActive(state()),
-    // Only the primary button drags a resize handle.
-    start(event: PointerEvent) {
-      if (event.button !== 0) return
-      dispatch({ type: "pointer.down" })
+    active: () => state.active,
+    start,
+    touch() {
+      start()
+      t = window.setTimeout(stop, 120)
     },
-    touch: () => dispatch({ type: "resize.touched" }),
   }
 }
 

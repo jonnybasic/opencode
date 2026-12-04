@@ -1,4 +1,5 @@
-import { createSignal, Show, type ParentProps } from "solid-js"
+// @ts-nocheck
+import { createSignal } from "solid-js"
 import { Field } from "./field"
 import { InlineInput } from "@opencode/ui/inline-input"
 import { TextInput } from "@opencode/ui/text-input"
@@ -28,29 +29,9 @@ Omit \`Field.Control\` and place the input directly inside \`Field\` — a11y pr
 - \`Field.Control\`: optional wrapper (marker only).
 `
 
-const args = { invalid: false, label: "Label", tooltip: "", prefix: "Prefix", suffix: "Suffix" }
-
-function Example(props: ParentProps<typeof args>) {
-  return (
-    <div style={{ width: "280px" }}>
-      <Field invalid={props.invalid}>
-        <Field.Label tooltip={props.tooltip}>{props.label}</Field.Label>
-        <Show when={props.prefix}>
-          <Field.Prefix>{props.prefix}</Field.Prefix>
-        </Show>
-        {props.children}
-        <Show when={props.suffix}>
-          <Field.Suffix>{props.suffix}</Field.Suffix>
-        </Show>
-      </Field>
-    </div>
-  )
-}
-
 export default {
   title: "UI/Field",
   id: "ui-field",
-  args,
   subcomponents: {
     Label: Field.Label,
     Prefix: Field.Prefix,
@@ -70,60 +51,86 @@ export default {
 }
 
 export const TextInputExample = {
-  args: { tooltip: "Additional context" },
-  render: (props: typeof args) => (
-    <Example {...props}>
-      <Field.Control>
-        <TextInput placeholder="Text" showCopyButton />
-      </Field.Control>
-    </Example>
+  render: () => (
+    <div style={{ width: "280px" }}>
+      <Field>
+        <Field.Label tooltip="Additional context">Label</Field.Label>
+        <Field.Prefix>Prefix</Field.Prefix>
+        <Field.Control>
+          <TextInput placeholder="Text" showCopyButton />
+        </Field.Control>
+        <Field.Suffix>Suffix</Field.Suffix>
+      </Field>
+    </div>
   ),
 }
 
 export const TextInputDirectChild = {
-  render: (props: typeof args) => (
-    <Example {...props}>
-      <TextInput placeholder="Text" />
-    </Example>
+  render: () => (
+    <div style={{ width: "280px" }}>
+      <Field>
+        <Field.Label>Label</Field.Label>
+        <Field.Prefix>Prefix</Field.Prefix>
+        <TextInput placeholder="Text" />
+        <Field.Suffix>Suffix</Field.Suffix>
+      </Field>
+    </div>
   ),
 }
 
 export const TextareaExample = {
-  render: (props: typeof args) => (
-    <Example {...props}>
-      <Textarea placeholder="Text" />
-    </Example>
+  render: () => (
+    <div style={{ width: "280px" }}>
+      <Field>
+        <Field.Label>Label</Field.Label>
+        <Field.Prefix>Prefix</Field.Prefix>
+        <Textarea placeholder="Text" />
+        <Field.Suffix>Suffix</Field.Suffix>
+      </Field>
+    </div>
   ),
 }
 
 export const InlineInputExample = {
-  render: (props: typeof args) => (
-    <Example {...props}>
-      <InlineInput placeholder="0.00" width="100%" />
-    </Example>
+  render: () => (
+    <div style={{ width: "280px" }}>
+      <Field>
+        <Field.Label>Label</Field.Label>
+        <Field.Prefix>Prefix</Field.Prefix>
+        <InlineInput placeholder="0.00" width="100%" />
+        <Field.Suffix>Suffix</Field.Suffix>
+      </Field>
+    </div>
   ),
 }
 
 export const Invalid = {
-  args: { invalid: true },
-  render: (props: typeof args) => (
-    <Example {...props}>
-      <TextInput placeholder="Text" value="Invalid" showCopyButton />
-    </Example>
+  render: () => (
+    <div style={{ width: "280px" }}>
+      <Field invalid>
+        <Field.Label>Label</Field.Label>
+        <Field.Prefix>Prefix</Field.Prefix>
+        <TextInput placeholder="Text" defaultValue="Invalid" showCopyButton />
+        <Field.Suffix>Suffix</Field.Suffix>
+      </Field>
+    </div>
   ),
 }
 
 export const Controlled = {
-  args: { label: "Amount", prefix: "" },
-  render: (props: typeof args) => {
+  render: () => {
     const [value, setValue] = createSignal("")
 
     return (
-      <Example {...props} suffix={value() ? `Entered: ${value()}` : props.suffix}>
-        <Field.Control>
-          <TextInput placeholder="0.00" value={value()} onInput={(e) => setValue(e.currentTarget.value)} numeric />
-        </Field.Control>
-      </Example>
+      <div style={{ width: "280px" }}>
+        <Field>
+          <Field.Label>Amount</Field.Label>
+          <Field.Control>
+            <TextInput placeholder="0.00" value={value()} onInput={(e) => setValue(e.currentTarget.value)} numeric />
+          </Field.Control>
+          <Field.Suffix>{value() ? `Entered: ${value()}` : "Suffix"}</Field.Suffix>
+        </Field>
+      </div>
     )
   },
 }

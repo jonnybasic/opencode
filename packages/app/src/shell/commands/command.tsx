@@ -1,24 +1,19 @@
 import { createSimpleContext } from "@opencode/ui/context"
 import { useDialog } from "@opencode/ui/context/dialog"
-import { type Accessor, batch, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
+import { type Accessor, batch, createEffect, createMemo, onCleanup, onMount, untrack } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
-import { Predicate, Schema } from "effect"
+import { Schema } from "effect"
 import { Persistence } from "@/runtime/persistence/schema"
+import { makeEventListener } from "@solid-primitives/event-listener"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useSettings } from "@/settings/model"
 import { keybindRenames } from "@/settings/keybinds/migration"
 import en from "@/runtime/i18n/en"
 import { Persist, persisted } from "@/runtime/persistence/storage"
-import { INITIAL_KEYBIND_SUSPEND_STATE, selectKeybindsSuspended, transitionKeybindSuspend } from "./suspend-machine"
-import { chordStrokes, createAppKeymap, IS_MAC, keyFromKeyboardEvent, registerCommandLayers } from "./keymap"
-import type { ActiveKey, KeySequencePart } from "@opentui/keymap"
 
-export { keyFromKeyboardEvent }
+const IS_MAC = typeof navigator === "object" && /(Mac|iPod|iPhone|iPad)/.test(navigator.platform)
 
 const PALETTE_ID = "command.palette"
-
-/** Search commands: Search everything (the palette) limited to commands. */
-export const COMMAND_SEARCH_ID = "commands.search"
 
 export const DEFAULT_PALETTE_KEYBIND = "mod+k,mod+shift+p"
 
@@ -51,7 +46,37 @@ function actionId(id: string) {
   return id.slice(SUGGESTED_PREFIX.length)
 }
 
-type KeybindConfig = string
+function normalizeKey(key: string) {
+  if (key === ",") return "comma"
+
+  if (key === "+") return "plus"
+
+  if (key === " ") return "space"
+
+  return key.toLowerCase()
+}
+
+export function keyFromKeyboardEvent(event: KeyboardEvent) {
+  const key = normalizeKey(event.key)
+
+  if (!event.altKey || /^[a-z0-9]$/.test(key)) return key
+
+  if (!event.code.startsWith("Key") || event.code.length !== 4) return key
+
+  return event.code.slice(3).toLowerCase()
+}
+
+function signature(key: string, ctrl: boolean, meta: boolean, shift: boolean, alt: boolean) {
+  const mask = (ctrl ? 1 : 0) | (meta ? 2 : 0) | (shift ? 4 : 0) | (alt ? 8 : 0)
+
+  return `${key}:${mask}`
+}
+
+function signatureFromEvent(event: KeyboardEvent) {
+  return signature(keyFromKeyboardEvent(event), event.ctrlKey, event.metaKey, event.shiftKey, event.altKey)
+}
+
+export type KeybindConfig = string
 
 export interface Keybind {
   key: string
@@ -67,18 +92,12 @@ export type CommandSection = typeof CommandSection.Type
 
 export interface CommandOption {
   id: string
-  /** The GUI plugin that contributes the command. Settings > Shortcuts lists it only while that plugin is installed. */
-  plugin?: string
   title: string
   description?: string
-  /** Extra words the command palette matches, separated by spaces. */
-  keywords?: string
   category?: string
   /** Section of Settings > Shortcuts. Host commands leave it unset and are placed by id prefix. */
   section?: CommandSection
   keybind?: KeybindConfig
-  /** Command id whose custom keybind this command takes; Settings > Shortcuts lists only that command. */
-  follows?: string
   slash?: string
   slashArguments?: boolean
   /** Listed right after the option whose slash name this is, when one is registered. */
@@ -90,13 +109,8 @@ export interface CommandOption {
   hidden?: boolean
   /** The keybind also fires while a text field has focus. */
   editable?: boolean
-  /** The keybind fires only while focus is inside this element, ahead of keybinds without one. */
-  target?: () => HTMLElement | undefined
   when?: (event: KeyboardEvent) => boolean
-  /** The keybind leaves this event to its target, as if the command had no keybind. */
-  skip?: (event: KeyboardEvent) => boolean
-  /** From a keybind, returning false declines the key: the event goes on to its target. */
-  onSelect?: (source?: "palette" | "keybind" | "slash", input?: string) => void | false | Promise<void>
+  onSelect?: (source?: "palette" | "keybind" | "slash", input?: string) => void | Promise<void>
   onHighlight?: () => (() => void) | void
 }
 
@@ -107,19 +121,23 @@ export function commandPaletteOptions(options: CommandOption[]) {
   )
 }
 
-export type CommandSource = "palette" | "keybind" | "slash"
+export function resolveKeybindOption(candidates: CommandOption[] | undefined, event: KeyboardEvent) {
+  return candidates?.find((option) => option.when?.(event)) ?? candidates?.find((option) => !option.when)
+}
 
-const CommandCatalogItem = Persistence.struct({
-  plugin: Schema.optional(Schema.String),
+type CommandSource = "palette" | "keybind" | "slash"
+
+export const CommandCatalogItem = Persistence.struct({
   title: Schema.String,
   description: Schema.optional(Schema.String),
   category: Schema.optional(Schema.String),
   section: Persistence.optional(CommandSection),
   keybind: Schema.optional(Schema.String),
-  follows: Schema.optional(Schema.String),
   slash: Schema.optional(Schema.String),
   hidden: Schema.optional(Schema.Boolean),
 })
+
+export type CommandCatalogItem = typeof CommandCatalogItem.Type
 
 export const CommandCatalog = Schema.Record(Schema.String, Schema.mutableKey(CommandCatalogItem))
 
@@ -167,56 +185,50 @@ function placeAfterSlash(options: CommandOption[]) {
   })
 }
 
-/** The single-stroke combos of a keybind; chords such as `mod+k mod+c` are left out. */
 export function parseKeybind(config: string): Keybind[] {
   if (!config || config === "none") return []
 
-  return config
-    .split(",")
-    .filter((combo) => chordStrokes(combo).length === 1)
-    .map(parseStroke)
-}
+  return config.split(",").map((combo) => {
+    const parts = combo.trim().toLowerCase().split("+")
 
-function parseStroke(combo: string): Keybind {
-  const parts = combo.trim().toLowerCase().split("+")
-
-  const keybind: Keybind = {
-    key: "",
-    ctrl: false,
-    meta: false,
-    shift: false,
-    alt: false,
-  }
-
-  for (const part of parts) {
-    switch (part) {
-      case "ctrl":
-      case "control":
-        keybind.ctrl = true
-        break
-      case "meta":
-      case "cmd":
-      case "command":
-        keybind.meta = true
-        break
-      case "mod":
-        if (IS_MAC) keybind.meta = true
-        else keybind.ctrl = true
-        break
-      case "alt":
-      case "option":
-        keybind.alt = true
-        break
-      case "shift":
-        keybind.shift = true
-        break
-      default:
-        keybind.key = part
-        break
+    const keybind: Keybind = {
+      key: "",
+      ctrl: false,
+      meta: false,
+      shift: false,
+      alt: false,
     }
-  }
 
-  return keybind
+    for (const part of parts) {
+      switch (part) {
+        case "ctrl":
+        case "control":
+          keybind.ctrl = true
+          break
+        case "meta":
+        case "cmd":
+        case "command":
+          keybind.meta = true
+          break
+        case "mod":
+          if (IS_MAC) keybind.meta = true
+          else keybind.ctrl = true
+          break
+        case "alt":
+        case "option":
+          keybind.alt = true
+          break
+        case "shift":
+          keybind.shift = true
+          break
+        default:
+          keybind.key = part
+          break
+      }
+    }
+
+    return keybind
+  })
 }
 
 export function matchKeybind(keybinds: Keybind[], event: KeyboardEvent): boolean {
@@ -250,70 +262,57 @@ function displayKeybindParts(kb: Keybind, t?: (key: KeyLabel) => string) {
 
   if (!kb.key) return parts
 
-  const keys = new Map<string, string>([
-    ["arrowup", "↑"],
-    ["arrowdown", "↓"],
-    ["arrowleft", "←"],
-    ["arrowright", "→"],
-    ["up", "↑"],
-    ["down", "↓"],
-    ["left", "←"],
-    ["right", "→"],
-    ["comma", ","],
-    ["plus", "+"],
-  ])
+  const keys: Record<string, string> = {
+    arrowup: "↑",
+    arrowdown: "↓",
+    arrowleft: "←",
+    arrowright: "→",
+    comma: ",",
+    plus: "+",
+  }
 
-  const named = new Map<string, KeyLabel>([
-    ["backspace", "common.key.backspace"],
-    ["delete", "common.key.delete"],
-    ["end", "common.key.end"],
-    ["enter", "common.key.enter"],
-    ["esc", "common.key.esc"],
-    ["escape", "common.key.esc"],
-    ["home", "common.key.home"],
-    ["insert", "common.key.insert"],
-    ["pagedown", "common.key.pageDown"],
-    ["pageup", "common.key.pageUp"],
-    ["return", "common.key.enter"],
-    ["space", "common.key.space"],
-    ["tab", "common.key.tab"],
-  ])
+  const named: Record<string, KeyLabel> = {
+    backspace: "common.key.backspace",
+    delete: "common.key.delete",
+    end: "common.key.end",
+    enter: "common.key.enter",
+    esc: "common.key.esc",
+    escape: "common.key.esc",
+    home: "common.key.home",
+    insert: "common.key.insert",
+    pagedown: "common.key.pageDown",
+    pageup: "common.key.pageUp",
+    space: "common.key.space",
+    tab: "common.key.tab",
+  }
 
   const key = kb.key.toLowerCase()
-  const label = named.get(key)
 
   const displayKey =
-    keys.get(key) ??
-    (label ? keyText(label, t) : key.length === 1 ? key.toUpperCase() : key.charAt(0).toUpperCase() + key.slice(1))
+    keys[key] ??
+    (named[key]
+      ? keyText(named[key], t)
+      : key.length === 1
+        ? key.toUpperCase()
+        : key.charAt(0).toUpperCase() + key.slice(1))
 
   parts.push(displayKey)
 
   return parts
 }
 
-/**
- * The first combo of a keybind as keycap labels. A single stroke gives one label per key (⌘, K); a chord gives one
- * label per stroke (⌘K, ⌘C).
- */
 export function formatKeybindParts(config: string, t?: (key: KeyLabel) => string): string[] {
   if (!config || config === "none") return []
-  const strokes = chordStrokes(config.split(",")[0] ?? "")
+  const keybind = parseKeybind(config)[0]
 
-  if (strokes.length === 1) return displayKeybindParts(parseStroke(strokes[0]!), t)
-
-  return strokes.map((stroke) => joinParts(displayKeybindParts(parseStroke(stroke), t)))
+  return keybind ? displayKeybindParts(keybind, t) : []
 }
 
 export function formatKeybind(config: string, t?: (key: KeyLabel) => string): string {
-  const strokes = chordStrokes(config && config !== "none" ? (config.split(",")[0] ?? "") : "")
   const parts = formatKeybindParts(config, t)
 
-  if (strokes.length > 1) return parts.join(" ")
+  if (parts.length === 0) return ""
 
-  return joinParts(parts)
-}
-
-function joinParts(parts: string[]) {
   return IS_MAC ? parts.join("") : parts.join("+")
 }
 
@@ -336,20 +335,18 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
     const settings = useSettings()
     const language = useLanguage()
 
-    const [store, setStore] = createStore<{ registrations: CommandRegistration[] }>({
-      registrations: [],
+    const [store, setStore] = createStore({
+      registrations: [] as CommandRegistration[],
+      suspendCount: 0,
     })
-
-    const [suspendState, setSuspendState] = createSignal(INITIAL_KEYBIND_SUSPEND_STATE)
 
     const warnedDuplicates = new Set<string>()
 
     const [catalog, setCatalog, _, catalogReady] = persisted(Persist.global("command.catalog.v1"), CommandCatalog, {})
 
-    const bind = (id: string, def: KeybindConfig | undefined, follows?: string) => {
-      const base = actionId(id)
-      const custom = settings.keybinds.get(base) ?? (follows ? settings.keybinds.get(follows) : undefined)
-      const config = custom ?? (base === PALETTE_ID ? DEFAULT_PALETTE_KEYBIND : def)
+    const bind = (id: string, def: KeybindConfig | undefined) => {
+      const custom = settings.keybinds.get(actionId(id))
+      const config = custom ?? def
 
       if (!config || config === "none") return
 
@@ -388,13 +385,11 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
           setCatalog(
             actionId(opt.id),
             reconcile({
-              plugin: opt.plugin,
               title: opt.title,
               description: opt.description,
               category: opt.category,
               section: opt.section,
               keybind: opt.keybind,
-              follows: opt.follows,
               slash: opt.slash,
             }),
           )
@@ -402,7 +397,7 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
       )
     })
 
-    // Built-in plugins republished these commands under new ids. Drop the old entries so
+    // Built-in GUI extensions republished these commands under new ids. Drop the old entries so
     // Settings > Shortcuts lists each command once.
     createEffect(() => {
       if (!catalogReady()) return
@@ -416,8 +411,7 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
     const options = createMemo(() => {
       const resolved = registered().map((opt) => ({
         ...opt,
-        keybind: bind(opt.id, opt.keybind, opt.follows),
-        editable: opt.editable || opt.id === PALETTE_ID,
+        keybind: bind(opt.id, opt.keybind),
       }))
 
       const suggested = resolved.filter((x) => x.suggested && !x.disabled)
@@ -432,37 +426,42 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
       ]
     })
 
-    const suspended = () => selectKeybindsSuspended(suspendState())
+    const suspended = () => store.suspendCount > 0
 
-    const app = createAppKeymap({ blocked: () => suspended() || !!dialog.active, editable: isEditableTarget })
+    const palette = createMemo(() => {
+      const config = settings.keybinds.get(PALETTE_ID) ?? DEFAULT_PALETTE_KEYBIND
+      const keybinds = parseKeybind(config)
 
-    const [pending, setPending] = createStore<{ sequence: readonly KeySequencePart[]; next: readonly ActiveKey[] }>({
-      sequence: [],
-      next: [],
+      return new Set(keybinds.map((kb) => signature(kb.key, kb.ctrl, kb.meta, kb.shift, kb.alt)))
     })
 
-    onCleanup(app.destroy)
+    const keymap = createMemo(() => {
+      const map = new Map<string, CommandOption[]>()
 
-    onCleanup(
-      app.keymap.on("pendingSequence", (sequence) =>
-        setPending({ sequence, next: sequence.length ? app.keymap.getActiveKeys() : [] }),
-      ),
-    )
+      for (const option of options()) {
+        if (option.id.startsWith(SUGGESTED_PREFIX)) continue
 
-    createEffect(() => {
-      const bound = options().filter((option) => !option.id.startsWith(SUGGESTED_PREFIX) && !option.disabled)
+        if (option.disabled) continue
 
-      // The palette's keys come first, so they win over any other command on the same keys.
-      onCleanup(
-        registerCommandLayers(
-          app.keymap,
-          [
-            ...bound.filter((option) => option.id === PALETTE_ID),
-            ...bound.filter((option) => option.id !== PALETTE_ID),
-          ],
-          (id) => settings.keybinds.get(id) !== undefined,
-        ),
-      )
+        if (!option.keybind) continue
+
+        const keybinds = parseKeybind(option.keybind)
+
+        for (const kb of keybinds) {
+          if (!kb.key) continue
+          const sig = signature(kb.key, kb.ctrl, kb.meta, kb.shift, kb.alt)
+          const existing = map.get(sig)
+
+          if (existing) {
+            existing.push(option)
+            continue
+          }
+
+          map.set(sig, [option])
+        }
+      }
+
+      return map
     })
 
     const optionMap = createMemo(() => {
@@ -486,11 +485,40 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
       run(PALETTE_ID, "palette")
     }
 
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (suspended() || dialog.active) return
+
+      const sig = signatureFromEvent(event)
+      const isPalette = palette().has(sig)
+      const option = resolveKeybindOption(keymap().get(sig), event)
+      const modified = event.ctrlKey || event.metaKey || event.altKey
+      const isTab = event.key === "Tab"
+
+      if (isEditableTarget(event.target) && !isPalette && !option?.editable && !modified && !isTab) return
+
+      if (isPalette) {
+        event.preventDefault()
+        event.stopPropagation()
+        showPalette()
+
+        return
+      }
+
+      if (!option) return
+      event.preventDefault()
+      event.stopPropagation()
+      void option.onSelect?.("keybind")
+    }
+
+    onMount(() => {
+      makeEventListener(document, "keydown", handleKeyDown, { capture: true })
+    })
+
     function register(cb: () => CommandOption[]): void
     function register(key: string, cb: () => CommandOption[]): void
     function register(key: string | (() => CommandOption[]), cb?: () => CommandOption[]) {
-      const id = Predicate.isString(key) ? key : undefined
-      const next = Predicate.isString(key) ? cb : key
+      const id = typeof key === "string" ? key : undefined
+      const next = typeof key === "function" ? key : cb
 
       if (!next) return
       const options = createMemo(next)
@@ -509,12 +537,10 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
     }
 
     const keybindConfig = (id: string) => {
+      if (id === PALETTE_ID) return settings.keybinds.get(PALETTE_ID) ?? DEFAULT_PALETTE_KEYBIND
       const base = actionId(id)
 
-      return (
-        options().find((x) => actionId(x.id) === base)?.keybind ??
-        bind(base, catalog[base]?.keybind, catalog[base]?.follows)
-      )
+      return options().find((x) => actionId(x.id) === base)?.keybind ?? bind(base, catalog[base]?.keybind)
     }
 
     return {
@@ -534,20 +560,6 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
 
         return config ? formatKeybindParts(config, language.t) : []
       },
-      /** The key sequence in progress, and the keys that can continue it. */
-      pending,
-      /** Formats one stroke of a pending key sequence. */
-      strokeParts(part: Pick<KeySequencePart, "stroke">) {
-        const stroke = part.stroke
-
-        return displayKeybindParts(
-          { key: stroke.name, ctrl: stroke.ctrl, meta: stroke.super, shift: stroke.shift, alt: stroke.meta },
-          language.t,
-        )
-      },
-      title(id: string) {
-        return optionMap().get(id)?.title
-      },
       /** The event matches the command's effective keybind (user override or default). */
       matches(id: string, event: KeyboardEvent) {
         const config = keybindConfig(id)
@@ -555,17 +567,8 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
         return !!config && matchKeybind(parseKeybind(config), event)
       },
       show: showPalette,
-      /** Suspends command keybinds until the returned release runs. Each caller holds its own lease. */
-      suspend() {
-        const next = transitionKeybindSuspend(untrack(suspendState), { type: "suspend" })
-        setSuspendState(next)
-
-        return () =>
-          setSuspendState((current) => transitionKeybindSuspend(current, { type: "resume", hold: next.issued }))
-      },
-      /** One shared idempotent hold: `false` suspends keybinds and `true` releases only that hold. */
       keybinds(enabled: boolean) {
-        setSuspendState((current) => transitionKeybindSuspend(current, { type: "keybinds", enabled }))
+        setStore("suspendCount", (count) => Math.max(0, count + (enabled ? -1 : 1)))
       },
       suspended,
       get catalog() {

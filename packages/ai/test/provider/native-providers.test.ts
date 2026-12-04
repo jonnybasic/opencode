@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { ConfigProvider, Effect } from "effect"
 import { HttpClientRequest } from "effect/http"
-import { ai, Message, ToolDefinition } from "../../src/effect.js"
+import { LLM, Message, ToolDefinition } from "../../src/index.js"
 import {
   AmazonBedrock,
   AmazonBedrockMantle,
@@ -83,8 +83,7 @@ describe("native OpenAI-compatible providers", () => {
 
     expect(together).toMatchObject({
       provider: "togetherai",
-      compatibility: { maxTokensField: "max_tokens" },
-      capabilities: { tools: { strict: false } },
+      compatibility: { maxTokensField: "max_tokens", supportsStrictMode: false },
       route: { id: "togetherai-chat", protocol: "openai-chat" },
     })
     expect(together.route.endpoint.baseURL).toBe("https://api.together.xyz/v1")
@@ -111,12 +110,12 @@ describe("native OpenAI-compatible providers", () => {
         expect(selected.route.endpoint.baseURL).toBe(settings.baseURL)
         const input = {
           prompt: "Use a tool.",
-          maxTokens: 48,
+          generation: { maxTokens: 48 },
           tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
         }
-        const native = yield* compileRequest(ai.request({ ...input, model: selected }))
+        const native = yield* compileRequest(LLM.request({ ...input, model: selected }))
         const generic = yield* compileRequest(
-          ai.request({
+          LLM.request({
             ...input,
             model: OpenAICompatible.configure({ ...settings, provider: provider.id }).model("test-model"),
           }),
@@ -139,10 +138,10 @@ describe("native OpenAI-compatible providers", () => {
   it.effect("applies native provider request defaults even with a custom gateway URL", () =>
     Effect.gen(function* () {
       const together = yield* compileRequest(
-        ai.request({
+        LLM.request({
           model: TogetherAI.configure({ apiKey: "fixture", baseURL: "https://gateway.example/v1" }).model("llama"),
           prompt: "Use a tool.",
-          maxTokens: 32,
+          generation: { maxTokens: 32 },
           tools: [
             ToolDefinition.make({ name: "lookup", description: "Look up data", inputSchema: { type: "object" } }),
           ],
@@ -160,9 +159,9 @@ describe("native OpenAI-compatible providers", () => {
       expect(together.body.tools?.[0]?.function).not.toHaveProperty("strict")
 
       const cerebras = yield* compileRequest(
-        ai.request({
+        LLM.request({
           model: Cerebras.configure({ apiKey: "fixture", baseURL: "https://gateway.example/v1" }).model("qwen"),
-          maxTokens: 48,
+          generation: { maxTokens: 48 },
           messages: [
             Message.user("Think first."),
             Message.assistant([
@@ -213,9 +212,9 @@ describe("native OpenAI-compatible providers", () => {
       })
 
       expect(selected.route.endpoint.baseURL).toBe("https://gateway.example/v1")
-      expect(selected.options?.headers).toEqual({ "x-application": "opencode" })
-      expect(selected.options?.http?.body).toEqual({ service_tier: "priority" })
-      expect(selected.options?.providerOptions).toEqual({ reasoningEffort: "high" })
+      expect(selected.route.defaults.headers).toEqual({ "x-application": "opencode" })
+      expect(selected.route.defaults.http?.body).toEqual({ service_tier: "priority" })
+      expect(selected.route.defaults.providerOptions).toEqual({ reasoningEffort: "high" })
     }
   })
 
@@ -273,7 +272,7 @@ describe("native OpenAI-compatible providers", () => {
       ]
 
       yield* Effect.forEach(scenarios, (scenario) =>
-        ai.generate(ai.request({ model: scenario.model, prompt: "Say hello." })).pipe(
+        LLM.generate(LLM.request({ model: scenario.model, prompt: "Say hello." })).pipe(
           Effect.provide(
             dynamicResponse((input) =>
               Effect.gen(function* () {

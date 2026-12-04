@@ -50,10 +50,8 @@ export interface Interface {
   readonly remove: (origin: string) => Effect.Effect<void>
   /** Resolves and caches the configuration for a registered source. */
   readonly resolve: (entry: Entry, variables: Readonly<Record<string, string>>) => Effect.Effect<Config[], Error>
-  /** Returns the last configuration resolved for an origin, kept until it is cleared or the source is removed. */
+  /** Returns the last configuration resolved for an origin, kept until the source is removed. */
   readonly cached: (origin: string) => Effect.Effect<Config[]>
-  /** Drops the last configuration resolved for an origin while keeping the source registered. */
-  readonly clearCached: (origin: string) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/WellKnown") {}
@@ -138,34 +136,26 @@ const layer = Layer.effect(
       return { origin, integrationID: Integration.ID.make(origin), manifest }
     })
 
-    const loadSource = (origin: string) =>
-      loadEntry(origin).pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("skipping wellknown source", { origin, error }).pipe(Effect.as(undefined)),
-        ),
-      )
-
-    const readOrigins = kv.get(sourcesKey).pipe(Effect.map((value) => (Schema.is(Sources)(value) ? value : [])))
-
     const load = Effect.fn("WellKnown.load")(function* () {
-      const origins = yield* readOrigins
+      const value = yield* kv.get(sourcesKey)
+      const origins = Schema.is(Sources)(value) ? value : []
       const current = yield* Ref.get(cache)
-      const loaded = yield* Effect.forEach(origins, (origin) => {
+      const entries = yield* Effect.forEach(origins, (origin) => {
         const cached = current.get(origin)
         if (cached) return Effect.succeed(cached)
-        return loadSource(origin)
+        return loadEntry(origin)
       })
-      const entries = loaded.filter((entry) => entry !== undefined)
       yield* Ref.set(cache, new Map(entries.map((entry) => [entry.origin, entry])))
       return entries
     })
 
     const refresh = Effect.fn("WellKnown.refresh")(
       function* () {
-        const origins = yield* readOrigins
+        const value = yield* kv.get(sourcesKey)
+        const origins = Schema.is(Sources)(value) ? value : []
         if (!origins.length) return false
-        const entries = yield* Effect.forEach(origins, loadSource)
-        const next = new Map(entries.filter((entry) => entry !== undefined).map((entry) => [entry.origin, entry]))
+        const entries = yield* Effect.forEach(origins, loadEntry)
+        const next = new Map(entries.map((entry) => [entry.origin, entry]))
         const changed = !isDeepStrictEqual(Ref.getUnsafe(cache), next)
         if (!changed) return false
         yield* Ref.set(cache, next)
@@ -184,7 +174,8 @@ const layer = Layer.effect(
           const origin = value.replace(/\/+$/, "")
           const entry = yield* loadEntry(origin)
           if (!entry.manifest.auth) return yield* Effect.fail(new Error(`No authentication method found at ${origin}`))
-          const origins = yield* readOrigins
+          const sources = yield* kv.get(sourcesKey)
+          const origins = Schema.is(Sources)(sources) ? sources : []
           yield* kv.set(sourcesKey, Array.from(new Set([...origins, origin])))
           yield* Ref.update(cache, (current) => new Map(current).set(origin, entry))
           yield* bus.publish(Event.Updated, {}, { global: true })
@@ -195,7 +186,8 @@ const layer = Layer.effect(
       remove: Effect.fn("WellKnown.remove")(
         function* (value) {
           const origin = value.replace(/\/+$/, "")
-          const origins = yield* readOrigins
+          const sources = yield* kv.get(sourcesKey)
+          const origins = Schema.is(Sources)(sources) ? sources : []
           yield* kv.set(
             sourcesKey,
             origins.filter((item) => item !== origin),
@@ -219,9 +211,6 @@ const layer = Layer.effect(
       cached: Effect.fn("WellKnown.cached")(function* (origin) {
         const value = yield* kv.get(configKey(origin))
         return Schema.is(Configs)(value) ? [...value] : []
-      }),
-      clearCached: Effect.fn("WellKnown.clearCached")(function* (origin) {
-        yield* kv.remove(configKey(origin))
       }),
     })
   }),

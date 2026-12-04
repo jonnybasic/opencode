@@ -1,6 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import path from "node:path"
-import { Option, Schema } from "effect"
 import type { BrowserWindow, Rectangle } from "electron"
 
 // Remembers a window's bounds and maximized / fullscreen flags across launches in the same JSON
@@ -22,108 +21,51 @@ export type Displays = {
   matching: (bounds: Rectangle) => Rectangle
 }
 
-const StateFile = Schema.fromJsonString(
-  Schema.Struct({
-    x: Schema.optional(Schema.Int),
-    y: Schema.optional(Schema.Int),
-    width: Schema.optional(Schema.Int),
-    height: Schema.optional(Schema.Int),
-    displayBounds: Schema.optional(
-      Schema.Struct({ x: Schema.Int, y: Schema.Int, width: Schema.Int, height: Schema.Int }),
-    ),
-    isMaximized: Schema.optional(Schema.Boolean),
-    isFullScreen: Schema.optional(Schema.Boolean),
-  }),
-)
-
 // Bounds are only trusted when they still fit on one of the current displays; otherwise the window
-// falls back to the default size on the primary display. A saved maximized or fullscreen state is
-// kept in every fallback so manage() can restore it.
-export function resolveWindowState(
-  saved: Partial<WindowState> | undefined,
-  defaults: { width: number; height: number },
-  displays: Displays,
-): WindowState {
-  if (!saved) return { width: defaults.width, height: defaults.height }
+// falls back to the default size on the primary display. A saved maximized or fullscreen state
+// without bounds is kept so manage() can restore it.
+export function resolveWindowState(saved: unknown, defaults: { width: number; height: number }, displays: Displays) {
+  const state = isState(saved) ? saved : undefined
 
-  if (!hasBounds(saved)) {
-    return saved.isMaximized || saved.isFullScreen
-      ? { ...saved, width: defaults.width, height: defaults.height }
-      : { width: defaults.width, height: defaults.height }
+  if (!state) return { width: defaults.width, height: defaults.height } satisfies WindowState
+
+  if (!hasBounds(state)) {
+    return state.isMaximized || state.isFullScreen
+      ? ({ ...state, width: defaults.width, height: defaults.height } satisfies WindowState)
+      : ({ width: defaults.width, height: defaults.height } satisfies WindowState)
   }
 
-  const savedDisplay = saved.displayBounds
+  if (!state.displayBounds) return state
+  const visible = displays.all().some((bounds) => within(state, bounds))
 
-  if (!savedDisplay) return saved
-  const all = displays.all()
-
-  // Normal bounds are only recorded while the window is restored, so a window maximized on another
-  // display keeps x/y on the display it was restored on. maximize() uses the display under the normal
-  // bounds, so move them onto the saved display while it is still connected.
-  const target =
-    saved.isMaximized || saved.isFullScreen ? all.find((bounds) => sameBounds(bounds, savedDisplay)) : undefined
-
-  if (target && !within(saved, target)) {
-    const width = Math.min(saved.width, target.width)
-    const height = Math.min(saved.height, target.height)
-
-    return {
-      ...saved,
-      x: target.x + Math.floor((target.width - width) / 2),
-      y: target.y + Math.floor((target.height - height) / 2),
-      width,
-      height,
-    }
-  }
-
-  // Windows counts a window's invisible resize borders in its bounds, so a window snapped to a display's edge hangs
-  // about 7px off it at 100% scale and more at higher scales.
-  const slack = process.platform === "win32" ? 16 : 0
-
-  if (all.some((bounds) => within(saved, bounds, slack))) return saved
-  const primary = displays.primary()
+  if (visible) return state
 
   return {
     width: defaults.width,
     height: defaults.height,
-    x: primary.x,
-    y: primary.y,
-    displayBounds: primary,
-    isMaximized: saved.isMaximized,
-    isFullScreen: saved.isFullScreen,
-  }
+    x: 0,
+    y: 0,
+    displayBounds: displays.primary(),
+  } satisfies WindowState
 }
 
 export function windowStateFile(id: string) {
   return `window-state-${id.replace(/[^a-zA-Z0-9._-]/g, "-")}.json`
 }
 
-export function readWindowState(file: string) {
+export function readWindowState(file: string): unknown {
   if (!existsSync(file)) return undefined
 
-  return Option.getOrUndefined(Schema.decodeUnknownOption(StateFile)(readFileSync(file, "utf8")))
-}
-
-type ManagedEvent = "resize" | "move" | "close" | "closed"
-
-export type ManagedWindow = Pick<
-  BrowserWindow,
-  | "maximize"
-  | "setFullScreen"
-  | "isDestroyed"
-  | "isMaximized"
-  | "isMinimized"
-  | "isFullScreen"
-  | "getBounds"
-  | "getNormalBounds"
-> & {
-  on(event: ManagedEvent, listener: () => void): void
-  off(event: ManagedEvent, listener: () => void): void
+  try {
+    return JSON.parse(readFileSync(file, "utf8"))
+  } catch {
+    return undefined
+  }
 }
 
 // Tracks the window until it closes and writes the final state then. Bounds are recorded while
 // the window is in its normal state so a maximized window restores to its previous size.
-export function manageWindowState(win: ManagedWindow, file: string, initial: WindowState, displays: Displays) {
+export function manageWindowState(win: BrowserWindow, file: string, initial: WindowState, displays: Displays) {
   const state = { ...initial }
 
   if (state.isMaximized) win.maximize()
@@ -133,9 +75,6 @@ export function manageWindowState(win: ManagedWindow, file: string, initial: Win
 
   const update = () => {
     if (win.isDestroyed()) return
-
-    // A minimized window on Windows reports no maximized state and a frame at -32000, so it keeps how it was shown.
-    if (process.platform === "win32" && win.isMinimized()) return
     const bounds = win.getBounds()
 
     if (!win.isMaximized() && !win.isMinimized() && !win.isFullScreen()) {
@@ -143,16 +82,6 @@ export function manageWindowState(win: ManagedWindow, file: string, initial: Win
       state.y = bounds.y
       state.width = bounds.width
       state.height = bounds.height
-    }
-
-    // Windows keeps the frame a maximized window restores to and moves it with the window (Win+Shift+Arrow), which
-    // the bounds read while restored can never see.
-    if (process.platform === "win32" && win.isMaximized() && !win.isFullScreen()) {
-      const normal = win.getNormalBounds()
-      state.x = normal.x
-      state.y = normal.y
-      state.width = normal.width
-      state.height = normal.height
     }
 
     state.isMaximized = win.isMaximized()
@@ -182,19 +111,26 @@ export function manageWindowState(win: ManagedWindow, file: string, initial: Win
   win.on("closed", closed)
 }
 
-function hasBounds(state: Partial<WindowState>): state is WindowState & Required<Pick<WindowState, "x" | "y">> {
-  return state.x !== undefined && state.y !== undefined && (state.width ?? 0) > 0 && (state.height ?? 0) > 0
+function isState(value: unknown): value is WindowState {
+  return typeof value === "object" && value !== null
 }
 
-function within(state: WindowState & { x: number; y: number }, bounds: Rectangle, slack = 0) {
+function hasBounds(state: WindowState): state is WindowState & Required<Pick<WindowState, "x" | "y">> {
   return (
-    state.x >= bounds.x - slack &&
-    state.y >= bounds.y - slack &&
-    state.x + state.width <= bounds.x + bounds.width + slack &&
-    state.y + state.height <= bounds.y + bounds.height + slack
+    Number.isInteger(state.x) &&
+    Number.isInteger(state.y) &&
+    Number.isInteger(state.width) &&
+    state.width > 0 &&
+    Number.isInteger(state.height) &&
+    state.height > 0
   )
 }
 
-function sameBounds(a: Rectangle, b: Rectangle) {
-  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+function within(state: WindowState & { x: number; y: number }, bounds: Rectangle) {
+  return (
+    state.x >= bounds.x &&
+    state.y >= bounds.y &&
+    state.x + state.width <= bounds.x + bounds.width &&
+    state.y + state.height <= bounds.y + bounds.height
+  )
 }

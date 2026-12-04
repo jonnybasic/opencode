@@ -56,14 +56,12 @@ const document = {
 } satisfies SessionDocument
 
 export const ErrorAndUpdates = {
-  args: { preset: "detailed" },
-  argTypes: { preset: { options: timelinePresets.map((preset) => preset.id) } },
-  render: (args: { preset: string }) => (
+  render: () => (
     <section class="mx-auto min-h-screen w-full max-w-[720px] bg-v2-background-bg-base p-6">
       <CurrentSessionProviders document={document}>
         <SessionTimeline
           document={document}
-          timelineDetail={timelinePresets.find((preset) => preset.id === args.preset)!.value}
+          timelineDetail={timelinePresets.find((preset) => preset.id === "detailed")!.value}
         />
       </CurrentSessionProviders>
     </section>

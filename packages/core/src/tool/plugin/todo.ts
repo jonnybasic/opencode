@@ -1,11 +1,10 @@
 export * as TodoTool from "./todo.js"
 
-import { ToolFailure } from "@opencode/ai/effect"
+import { ToolFailure } from "@opencode/ai"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { Effect, Schema } from "effect"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
-import { Flag } from "../../flag.js"
 import { Permission } from "../../permission.js"
 import DESCRIPTION from "../todowrite.txt"
 
@@ -48,8 +47,7 @@ export const Plugin = {
     const permission = yield* Permission.Service
     // Internal plugins are not re-run on config changes, so reload the tool transform instead.
     const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, ctx.tool.reload())
-    const flags = yield* Flag.Service
-    const enabled = () => flags.resolve(loaded.entries).todo.enabled
+    const enabled = () => Config.latest(loaded.entries, "experimental")?.todo === true
 
     yield* ctx.tool
       .transform((editor) => {
@@ -66,7 +64,9 @@ export const Plugin = {
                 action: name,
                 resources: ["*"],
                 save: ["*"],
-                ...Permission.invocation(context),
+                sessionID: context.sessionID,
+                agent: context.agent,
+                source: { type: "tool", messageID: context.messageID, id: context.id },
               })
               .pipe(
                 Effect.mapError((error) => new ToolFailure({ message: "Unable to update todos", error })),

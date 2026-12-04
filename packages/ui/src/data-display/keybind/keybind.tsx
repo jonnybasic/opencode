@@ -3,7 +3,7 @@ import "./keybind.css"
 
 export interface KeybindProps extends ComponentProps<"div"> {
   keys: string[]
-  variant?: "neutral" | "ghost" | "outline"
+  variant?: "neutral" | "ghost"
 }
 
 export function Keybind(props: KeybindProps) {

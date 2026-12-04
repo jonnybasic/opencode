@@ -6,9 +6,6 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Environment } from "@opencode/core/environment/index"
 import { FileMutation } from "@opencode/core/file-mutation"
-import { FileWrite } from "@opencode/core/file-write"
-import { Config } from "@opencode/core/config"
-import { Flag } from "@opencode/core/flag"
 import { Formatter } from "@opencode/core/formatter"
 import { Location } from "@opencode/core/location"
 import { FileAccess } from "@opencode/core/file-access"
@@ -30,13 +27,12 @@ const editToolNode = makeLocationNode({
   layer: Layer.effectDiscard(registerToolPlugin(EditTool.Plugin)),
   deps: [
     Tool.node,
-    FileWrite.node,
+    FileAccess.node,
     FileMutation.node,
     Environment.node,
+    Formatter.node,
     Location.node,
     Permission.node,
-    Config.node,
-    Flag.node,
   ],
 })
 
@@ -47,20 +43,17 @@ const makeEditFixture = () => {
     writes: string[]
     reads: number
     denyAction?: string
-    readAllowed: boolean
     afterRead: () => Effect.Effect<void>
     formatFile: (target: string) => Effect.Effect<boolean>
   } = {
     assertions: [],
     writes: [],
     reads: 0,
-    readAllowed: true,
     afterRead: () => Effect.void,
     formatFile: () => Effect.succeed(false),
   }
 
   const permission = permissionLayer({
-    allows: (input) => Effect.succeed(input.action === "read" && fixture.readAllowed),
     assert: (input) =>
       Effect.sync(() => fixture.assertions.push(input)).pipe(
         Effect.andThen(
@@ -78,7 +71,7 @@ const makeEditFixture = () => {
   })
 
   const formatter = Layer.mock(Formatter.Service, {
-    file: (target) => fixture.formatFile(target.absolute),
+    file: (target) => fixture.formatFile(target),
   })
 
   return Object.assign(fixture, { permission, formatter })
@@ -114,7 +107,6 @@ const withTool = <A, E, R>(
         Location.node.replace(activeLocation),
         Formatter.node.replace(fixture.formatter),
         Permission.node.replace(fixture.permission),
-        Config.node.replace(Config.testLayer()),
       ]),
     ),
   )
@@ -126,7 +118,7 @@ const call = (input: typeof EditTool.Input.Type, id = "call-edit") => ({
   call: { type: "tool-call" as const, id, name: "edit", input },
 })
 
-const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
+const it = testEffect(Layer.empty)
 
 describe("EditTool", () => {
   it.live("registers and replaces relative exact text through FileMutation once", () =>
@@ -137,10 +129,7 @@ describe("EditTool", () => {
         Effect.andThen(
           withTool(tmp.path, edit, (registry) =>
             Effect.gen(function* () {
-              expect(yield* toolDefinitions(registry)).toMatchObject([
-                { name: "edit", outputSchema: { type: "string" } },
-                { name: "execute" },
-              ])
+              expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toEqual(["edit", "execute"])
               expect(
                 (yield* toolDefinitions(registry, [{ action: "edit", resource: "*", effect: "deny" }])).map(
                   (tool) => tool.name,
@@ -158,8 +147,12 @@ describe("EditTool", () => {
                   text: "Edited hello.txt (1 replacement)",
                 },
               ])
-              expect(settled.output).toBe("Edited hello.txt (1 replacement)")
+              // Compact UI metadata carries the file diffs the TUI renders.
               expect(settled.metadata).toMatchObject({
+                files: [{ file: "hello.txt", status: "modified", additions: 1, deletions: 1 }],
+              })
+              expect(settled.output).toEqual({
+                replacements: 1,
                 files: [
                   {
                     file: "hello.txt",
@@ -212,6 +205,7 @@ describe("EditTool", () => {
               )
               expect(settled.status).toBe("completed")
               if (settled.status !== "completed") return
+              expect(settled.output.files[0]?.patch).toContain("-before\n+AFTER")
               expect(settled.metadata?.files?.[0]?.patch).toContain("-before\n+AFTER")
               expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("AFTER\n")
             }),
@@ -436,62 +430,6 @@ describe("EditTool", () => {
     }),
   )
 
-  it.live("points a missed oldString at the closest lines, or at newString already applied, when read is allowed", () =>
-    withTempDir((tmp) => {
-      const edit = makeEditFixture()
-      const target = path.join(tmp.path, "miss.ts")
-      const miss = (oldString: string, newString: string) =>
-        withTool(tmp.path, edit, (registry) => executeTool(registry, call({ path: "miss.ts", oldString, newString })))
-      const missed = "Could not find oldString in miss.ts. It must match exactly, including whitespace and indentation."
-      return Effect.promise(() =>
-        fs.writeFile(
-          target,
-          "import { a } from './a'\n\nexport function run() {\n  const value = a()\n  return value + 1\n}\n",
-        ),
-      ).pipe(
-        Effect.andThen(
-          Effect.gen(function* () {
-            expect(yield* miss("export function run() {\n\tconst value = a()\n\treturn value + 2\n}", "x")).toEqual({
-              status: "error",
-              error: {
-                type: "tool.execution",
-                message: `${missed}\n\nThe closest lines in the file:\n3: export function run() {\n4:   const value = a()\n5:   return value + 1\n6: }`,
-              },
-            })
-            expect(yield* miss("  return value + 2", "  return value + 1")).toEqual({
-              status: "error",
-              error: { type: "tool.execution", message: missed },
-            })
-            expect(yield* miss("const value = b()", "  const value = a()\n  return value + 1")).toEqual({
-              status: "error",
-              error: {
-                type: "tool.execution",
-                message: `${missed}\n\nnewString is already in the file, so this edit may already be applied.`,
-              },
-            })
-            expect(yield* miss("nothing like it", "anything")).toEqual({
-              status: "error",
-              error: { type: "tool.execution", message: missed },
-            })
-            expect(yield* miss("import { a } from './a'\n\n\n\n\n\n", "x")).toEqual({
-              status: "error",
-              error: {
-                type: "tool.execution",
-                message: `${missed}\n\nThe closest lines in the file:\n1: import { a } from './a'`,
-              },
-            })
-            edit.readAllowed = false
-            expect(yield* miss("export function run() {\n\tconst value = a()\n\treturn value + 2\n}", "x")).toEqual({
-              status: "error",
-              error: { type: "tool.execution", message: missed },
-            })
-            expect(edit.writes).toEqual([])
-          }),
-        ),
-      )
-    }),
-  )
-
   it.live("returns specific missing file and directory errors", () =>
     withTempDir((tmp) => {
       const edit = makeEditFixture()
@@ -534,7 +472,7 @@ describe("EditTool", () => {
           Effect.gen(function* () {
             expect(settled.status).toBe("completed")
             if (settled.status !== "completed") return
-            expect(settled.output).toBe("Edited all.txt (3 replacements)")
+            expect(settled.output).toMatchObject({ replacements: 3 })
             expect(settled.content).toEqual([{ type: "text", text: "Edited all.txt (3 replacements)" }])
             expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after after after")
             expect(edit.writes).toHaveLength(1)
@@ -611,7 +549,7 @@ describe("EditTool", () => {
                 registry,
                 call({ path: "overlap.txt", oldString: "a\na", newString: "x", replaceAll: true }),
               )
-              expect(replaced).toMatchObject({ status: "completed", output: "Edited overlap.txt (1 replacement)" })
+              expect(replaced).toMatchObject({ status: "completed", output: { replacements: 1 } })
               yield* executeTool(registry, call({ path: "windows.txt", oldString: "a\nb", newString: "x" }))
             }),
           ),
@@ -644,32 +582,6 @@ describe("EditTool", () => {
         ),
         Effect.andThen(() => Effect.promise(() => fs.readFile(target, "utf8"))),
         Effect.tap((content) => Effect.sync(() => expect(content).toBe("\uFEFFafter\r\nrest\r\n"))),
-      )
-    }),
-  )
-
-  it.live("refuses to rewrite a file that is not valid UTF-8", () =>
-    withTempDir((tmp) => {
-      const edit = makeEditFixture()
-      const target = path.join(tmp.path, "Invoice.java")
-      // "// José" in Latin-1, far from the edited line.
-      const bytes = Buffer.concat([Buffer.from("// Jos\xe9\n", "latin1"), Buffer.from("int MAX = 10;\n")])
-      return Effect.promise(() => fs.writeFile(target, bytes)).pipe(
-        Effect.andThen(
-          withTool(tmp.path, edit, (registry) =>
-            executeTool(registry, call({ path: "Invoice.java", oldString: "MAX = 10", newString: "MAX = 25" })),
-          ),
-        ),
-        Effect.tap((settled) =>
-          Effect.promise(async () => {
-            expect(settled).toMatchObject({
-              status: "error",
-              error: { message: expect.stringContaining("Unable to edit Invoice.java: file is not valid UTF-8.") },
-            })
-            expect(edit.writes).toEqual([])
-            expect(await fs.readFile(target)).toEqual(bytes)
-          }),
-        ),
       )
     }),
   )
@@ -775,7 +687,7 @@ describe("EditTool", () => {
             Effect.gen(function* () {
               expect(
                 yield* executeTool(registry, call({ path: "strip.sh", oldString: "\r", newString: "", replaceAll: true })),
-              ).toMatchObject({ status: "completed", output: "Edited strip.sh (2 replacements)" })
+              ).toMatchObject({ status: "completed", output: { replacements: 2 } })
               expect(
                 yield* executeTool(registry, call({ path: "whole.sh", oldString: "x\r\ny\r\n", newString: "x\ny\n" })),
               ).toMatchObject({ status: "completed" })
@@ -877,7 +789,7 @@ describe("EditTool", () => {
         ),
         Effect.andThen((result) =>
           Effect.gen(function* () {
-            expect(result).toMatchObject({ status: "completed", output: "Edited concurrent.txt (1 replacement)" })
+            expect(result).toMatchObject({ status: "completed", output: { replacements: 1 } })
             expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after\n")
             expect(edit.writes).toEqual([target])
           }),

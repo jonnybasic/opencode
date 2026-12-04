@@ -1,5 +1,6 @@
-import { createEffect, createSignal } from "solid-js"
-import { TextField, type TextFieldProps } from "./text-field"
+// @ts-nocheck
+import * as mod from "./text-field"
+import { create } from "../storybook/scaffold"
 
 const docs = `### Overview
 Text input with label, description, and optional copy-to-clipboard action.
@@ -25,40 +26,20 @@ Pair with \`Tooltip\` and \`IconButton\` for copy affordance (built in).
 
 `
 
-function Sample(props: TextFieldProps) {
-  const [value, setValue] = createSignal("")
-
-  createEffect(() => setValue(props.defaultValue ?? ""))
-
-  return <TextField {...props} value={value()} onChange={setValue} />
-}
+const story = create({
+  title: "UI/TextField",
+  mod,
+  args: {
+    label: "Label",
+    placeholder: "Type here...",
+    defaultValue: "Hello",
+  },
+})
 
 export default {
   title: "UI/TextField",
   id: "components-text-field",
-  component: TextField,
-  render: Sample,
-  args: {
-    label: "Label",
-    description: "",
-    error: "",
-    placeholder: "",
-    defaultValue: "",
-    variant: "normal",
-    hideLabel: false,
-    multiline: false,
-    copyable: false,
-    copyKind: "clipboard",
-    validationState: "valid",
-    required: false,
-    disabled: false,
-    readOnly: false,
-  } satisfies TextFieldProps,
-  argTypes: {
-    variant: { options: ["normal", "ghost"] },
-    copyKind: { options: ["clipboard", "link"] },
-    validationState: { options: ["valid", "invalid"] },
-  },
+  component: story.meta.component,
   tags: ["autodocs"],
   parameters: {
     docs: {
@@ -69,14 +50,13 @@ export default {
   },
 }
 
-export const Basic = { args: { placeholder: "Type here...", defaultValue: "Hello" } }
+export const Basic = story.Basic
 
 export const Variants = {
-  args: { label: "Normal", placeholder: "Type here...", defaultValue: "Value" },
-  render: (args: TextFieldProps) => (
+  render: () => (
     <div style={{ display: "grid", gap: "12px", width: "320px" }}>
-      <Sample {...args} />
-      <TextField label="Ghost" variant="ghost" placeholder="Type here..." defaultValue="Value" />
+      <mod.TextField label="Normal" placeholder="Type here..." defaultValue="Value" />
+      <mod.TextField label="Ghost" variant="ghost" placeholder="Type here..." defaultValue="Value" />
     </div>
   ),
 }
@@ -103,7 +83,6 @@ export const Error = {
     label: "Email",
     defaultValue: "invalid@",
     error: "Enter a valid email address",
-    validationState: "invalid",
   },
 }
 

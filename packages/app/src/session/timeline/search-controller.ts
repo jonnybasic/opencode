@@ -1,23 +1,18 @@
-import type { SessionMessageInfo } from "@opencode/client/promise"
 import { useCommand } from "@/shell/commands/command"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useData } from "@/runtime/server/current"
-import { createEffect, createMemo, createSignal, on, onCleanup, untrack } from "solid-js"
-import {
-  createTimelineSearchState,
-  extractSearchableParts,
-  findMatchesInParts,
-  normalizeSearchQuery,
-  timelineSearchView,
-  transitionTimelineSearch,
-  type SearchablePart,
-  type TimelineSearchEffect,
-  type TimelineSearchEvent,
-} from "./search-machine"
+import { Timeline } from "@opencode/session-ui/timeline/projection"
+import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js"
+import { createStore } from "solid-js/store"
 
-const NO_PARTS: readonly SearchablePart[] = Object.freeze([])
-
-const CLOSED_CORPUS = Object.freeze({ sessionID: undefined, parts: NO_PARTS })
+export type TimelineSearchMatch = {
+  messageID: string
+  role: "user" | "assistant"
+  revealID: string
+  partID: string
+  occurrence: number
+  text: string
+}
 
 const HIGHLIGHT_HIT = "timeline-search-hit"
 
@@ -25,13 +20,8 @@ const HIGHLIGHT_ACTIVE = "timeline-search-hit-active"
 
 const TEXT_SELECTORS = '[data-slot="text-part-body"], [data-slot="user-message-text"]'
 
-const FOLD_TOGGLE = '[data-slot="user-message-fold-toggle"]'
-
-// Matches the fold's mask in session-ui's message-part.css.
-const FOLD_FADE = 40
-
 function supportsHighlights() {
-  return !!globalThis.CSS?.highlights
+  return typeof CSS !== "undefined" && typeof CSS.highlights === "object" && CSS.highlights !== null
 }
 
 function clearHighlights() {
@@ -56,14 +46,7 @@ function collectRanges(
     const partID = part?.getAttribute("data-timeline-part-id")
     const isActivePart = activePartID !== undefined && partID === activePartID
     let occurrenceInPart = 0
-
-    // A folded user message's Read more button sits inside its text.
-    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
-      acceptNode: (node) =>
-        node.parentElement?.closest(FOLD_TOGGLE) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
-    })
-
-    // SAFETY: SHOW_TEXT restricts this walker to Text nodes.
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT)
     let node = walker.nextNode() as Text | null
 
     while (node) {
@@ -84,7 +67,6 @@ function collectRanges(
         at = lowerValue.indexOf(lower, from)
       }
 
-      // SAFETY: SHOW_TEXT restricts this walker to Text nodes.
       node = walker.nextNode() as Text | null
     }
   }
@@ -104,82 +86,91 @@ function applyHighlights(
   CSS.highlights.set(HIGHLIGHT_ACTIVE, new Highlight(...active))
 }
 
-type TimelineSearchInput = {
+export function createTimelineSearchController(input: {
   sessionID: () => string | undefined
   scrollRef: () => HTMLDivElement | undefined
   revealMessage: (id: string, partID?: string) => void
   pauseAutoScroll: () => void
-}
-
-export function createTimelineSearchController(input: TimelineSearchInput) {
+}) {
   const command = useCommand()
-  const data = useData()
-
-  const controller = createTranscriptSearch({ ...input, messages: (id) => data.session.message.list(id) })
-
-  command.register("session.search", () => [
-    {
-      id: "session.search",
-      title: controller.query.placeholder(),
-      keybind: "mod+f",
-      hidden: true,
-      onSelect: controller.query.open,
-    },
-  ])
-
-  return controller
-}
-
-export function createTranscriptSearch(
-  input: TimelineSearchInput & { messages: (id: string) => readonly SessionMessageInfo[] },
-) {
   const language = useLanguage()
-  const [searchState, setSearchState] = createSignal(createTimelineSearchState())
-  const view = createMemo(() => timelineSearchView(searchState()))
-  const visible = createMemo(() => view().visible)
-  const query = createMemo(() => view().query)
-  const searching = createMemo(() => query() !== "")
-  const activePartID = createMemo(() => view().activePartID)
-  const activeOccurrence = createMemo(() => view().activeOccurrence)
+  const data = useData()
+  const [state, setState] = createStore({ value: "", active: 0, visible: false })
+  const [focusTick, setFocusTick] = createSignal(0)
   let inputEl: HTMLInputElement | undefined
-  let focusFrame: number | undefined
-  let seekFrame: number | undefined
 
-  const searchableParts = (sessionID: string | undefined) =>
-    sessionID ? extractSearchableParts(input.messages(sessionID)) : NO_PARTS
+  const query = createMemo(() => state.value.trim().toLowerCase())
 
-  // Reads the transcript only while a query exists, so a closed or empty Find bar costs nothing while a reply
-  // streams, and typing reuses the lowercased parts.
-  const corpus = createMemo(() => {
-    if (!visible()) return CLOSED_CORPUS
+  const matches = createMemo<TimelineSearchMatch[]>(() => {
+    const value = query()
+
+    if (!value) return []
     const sessionID = input.sessionID()
 
-    return { sessionID, parts: searching() ? searchableParts(sessionID) : NO_PARTS }
+    if (!sessionID) return []
+    const messages = data.session.message.list(sessionID)
+    const result: TimelineSearchMatch[] = []
+    let revealID = ""
+
+    for (const message of messages) {
+      if (message.type === "user" || message.type === "shell") revealID = message.id
+
+      if (message.type !== "user" && message.type !== "assistant") continue
+
+      const visibleParts =
+        message.type === "user"
+          ? [{ id: `${message.id}:text:0`, content: { type: "text" as const, text: message.text } }]
+          : Timeline.contentEntries(message)
+
+      for (const textPart of visibleParts) {
+        if (textPart.content.type !== "text") continue
+        const text = textPart.content.text
+
+        if (!text) continue
+        const lower = text.toLowerCase()
+        let from = 0
+        let occurrence = 0
+        let at = lower.indexOf(value, from)
+
+        while (at !== -1) {
+          result.push({
+            messageID: message.id,
+            role: message.type,
+            revealID,
+            partID: textPart.id,
+            occurrence,
+            text,
+          })
+          occurrence += 1
+          from = at + value.length
+          at = lower.indexOf(value, from)
+        }
+      }
+    }
+
+    return result
   })
 
-  createEffect(
-    on(
-      corpus,
-      (next) => {
-        const current = searchState()
+  const activeIndex = createMemo(() => {
+    const list = matches()
 
-        if (current.status === "closed") return
-        const matches = findMatchesInParts(next.parts, current.query)
-        dispatch({
-          type: next.sessionID === current.sessionID ? "matches.synced" : "session.changed",
-          sessionID: next.sessionID,
-          matches,
-        })
-      },
-      { defer: true },
-    ),
-  )
+    if (list.length === 0) return 0
+
+    if (state.active >= list.length) return 0
+
+    if (state.active < 0) return 0
+
+    return state.active
+  })
+
+  const activePartID = createMemo(() => matches()[activeIndex()]?.partID)
+  const activeOccurrence = createMemo(() => matches()[activeIndex()]?.occurrence)
 
   createEffect(() => {
     const root = input.scrollRef()
     const q = query()
 
-    if (!root || !q) {
+    if (!root || !state.visible || !q) {
       clearHighlights()
 
       return
@@ -192,6 +183,8 @@ export function createTranscriptSearch(
       if (frame !== undefined) return
       frame = requestAnimationFrame(() => {
         frame = undefined
+
+        if (!state.visible) return
         applyHighlights(root, query(), activePartID(), activeOccurrence())
       })
     }
@@ -206,154 +199,111 @@ export function createTranscriptSearch(
     })
   })
 
-  onCleanup(() => dispatch({ type: "disposed" }))
+  createEffect(
+    on(focusTick, () => {
+      if (!state.visible) return
+      requestAnimationFrame(() => {
+        inputEl?.focus()
+        inputEl?.select()
+      })
+    }),
+  )
+
+  command.register("session.search", () => [
+    {
+      id: "session.search",
+      title: language.t("session.search.placeholder"),
+      keybind: "mod+f",
+      hidden: true,
+      onSelect: () => open(),
+    },
+  ])
+  const onOpenRequest = () => open()
+  document.addEventListener("opencode:timeline-search-open", onOpenRequest)
+  onCleanup(() => document.removeEventListener("opencode:timeline-search-open", onOpenRequest))
 
   function open() {
-    dispatch({ type: "open", sessionID: untrack(input.sessionID) })
+    setState("visible", true)
+    setFocusTick((t) => t + 1)
   }
 
-  function dispatch(event: TimelineSearchEvent) {
-    const current = untrack(searchState)
-    const next = transitionTimelineSearch(current, event)
-
-    if (next.state !== current) setSearchState(next.state)
-    next.effects.forEach(run)
-  }
-
-  function run(effect: TimelineSearchEffect) {
-    if (effect.type === "focus-input") {
-      cancelFocusFrame()
-      focusFrame = requestAnimationFrame(() => {
-        focusFrame = undefined
-
-        if (!inputEl?.isConnected) return
-        inputEl.focus()
-        inputEl.select()
-      })
-
-      return
-    }
-
-    if (effect.type === "blur-input") {
-      cancelFocusFrame()
-      inputEl?.blur()
-
-      return
-    }
-
-    if (effect.type === "reveal") {
-      input.pauseAutoScroll()
-      input.revealMessage(effect.revealID, effect.partID)
-
-      return
-    }
-
-    if (effect.type === "seek.schedule") {
-      cancelSeekFrame()
-      seekFrame = requestAnimationFrame(() => {
-        seekFrame = undefined
-        dispatch(probeSeek(effect))
-      })
-
-      return
-    }
-
-    if (effect.type === "unfold") {
-      input
-        .scrollRef()
-        ?.querySelector<HTMLElement>(`${FOLD_TOGGLE}[aria-controls="${CSS.escape(effect.foldID)}"]`)
-        ?.click()
-
-      return
-    }
-
-    if (effect.type === "scroll") {
-      input.scrollRef()?.scrollTo({ top: effect.top, behavior: "auto" })
-
-      return
-    }
-
-    if (effect.type === "cancel-frames") cancelFocusFrame()
-
-    // `seek.cancel` and `cancel-frames`.
-    cancelSeekFrame()
-  }
-
-  // Reads the DOM only; the machine decides whether the result is still current before anything is clicked or scrolled.
-  function probeSeek(effect: Extract<TimelineSearchEffect, { type: "seek.schedule" }>): TimelineSearchEvent {
-    const root = input.scrollRef()
-
-    if (!root) return { type: "seek.missing", attempt: effect.attempt }
-    const range = collectRanges(root, effect.query, effect.partID, effect.occurrence).active[0]
-
-    if (!range) return { type: "seek.missing", attempt: effect.attempt }
-    const rect = range.getBoundingClientRect()
-
-    // A match in or past a folded message's fading last lines opens the message, then scrolls to it.
-    const fold = effect.allowUnfold
-      ? range.startContainer.parentElement?.closest<HTMLElement>('[data-slot="user-message-fold"][data-folded]')
-      : undefined
-
-    if (
-      fold?.id &&
-      rect.bottom > fold.getBoundingClientRect().bottom - FOLD_FADE &&
-      root.querySelector(`${FOLD_TOGGLE}[aria-controls="${CSS.escape(fold.id)}"]`)
-    ) {
-      return { type: "seek.folded", attempt: effect.attempt, foldID: fold.id }
-    }
-
-    const rootRect = root.getBoundingClientRect()
-    const sticky = root.querySelector("[data-session-title]")
-    const inset = sticky instanceof HTMLElement ? sticky.offsetHeight : 0
-    const top = rect.top - rootRect.top + root.scrollTop - inset - (rootRect.height - rect.height) / 2
-
-    return { type: "seek.ready", attempt: effect.attempt, top: Math.max(0, top) }
-  }
-
-  function cancelFocusFrame() {
-    if (focusFrame !== undefined) cancelAnimationFrame(focusFrame)
-    focusFrame = undefined
-  }
-
-  function cancelSeekFrame() {
-    if (seekFrame !== undefined) cancelAnimationFrame(seekFrame)
-    seekFrame = undefined
+  function close() {
+    setState({ value: "", active: 0, visible: false })
+    inputEl?.blur()
   }
 
   function setValue(value: string) {
-    const current = untrack(searchState)
+    setState("value", value)
+    const list = matches()
+    const match = list[0]
 
-    if (current.status === "closed") return
-    const next = normalizeSearchQuery(value)
-
-    if (next === current.query) {
-      dispatch({ type: "query.changed", value, matches: current.matches })
+    if (!value.trim() || !match) {
+      setState("active", 0)
 
       return
     }
 
-    // The corpus holds parts only once a query exists, so the first character reads the transcript directly.
-    const parts = current.query ? untrack(corpus).parts : untrack(() => searchableParts(current.sessionID))
-    dispatch({ type: "query.changed", value, matches: findMatchesInParts(parts, next) })
+    setState("active", 0)
+    input.pauseAutoScroll()
+    input.revealMessage(match.revealID, match.partID)
+    scrollToMatch(match)
+  }
+
+  function scrollToMatch(match: TimelineSearchMatch) {
+    let attempts = 0
+
+    const seek = () => {
+      if (!state.visible) return
+      const root = input.scrollRef()
+
+      if (!root) return
+      const { active } = collectRanges(root, query(), match.partID, match.occurrence)
+
+      if (active.length === 0) {
+        if (attempts++ < 12) requestAnimationFrame(seek)
+
+        return
+      }
+
+      const rect = active[0].getBoundingClientRect()
+      const rootRect = root.getBoundingClientRect()
+      const sticky = root.querySelector("[data-session-title]")
+      const inset = sticky instanceof HTMLElement ? sticky.offsetHeight : 0
+      const top = rect.top - rootRect.top + root.scrollTop - inset - (rootRect.height - rect.height) / 2
+      root.scrollTo({ top: Math.max(0, top), behavior: "auto" })
+    }
+
+    requestAnimationFrame(seek)
+  }
+
+  function move(delta: number) {
+    const list = matches()
+
+    if (list.length === 0) return
+    const next = (activeIndex() + delta + list.length) % list.length
+    setState("active", next)
+    const match = list[next]
+
+    if (!match) return
+    input.pauseAutoScroll()
+    input.revealMessage(match.revealID, match.partID)
+    scrollToMatch(match)
   }
 
   return {
-    visible,
+    visible: () => state.visible,
     query: {
-      value: () => view().value,
+      value: () => state.value,
       placeholder: () => language.t("session.search.placeholder"),
       noResults: () => language.t("session.search.noResults"),
       open,
-      close: () => dispatch({ type: "close" }),
+      close,
       setValue,
     },
     result: {
-      showCount: () => view().showCount,
-      activeDisplay: () => view().activeDisplay,
-      count: () => view().count,
-      move: (delta: number) => dispatch({ type: "move", delta }),
-      previousLabel: () => language.t("ui.fileSearch.previousMatch"),
-      nextLabel: () => language.t("ui.fileSearch.nextMatch"),
+      activeIndex,
+      count: () => matches().length,
+      move,
     },
     element: {
       setInput: (element: HTMLInputElement) => (inputEl = element),

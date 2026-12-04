@@ -6,15 +6,8 @@ beforeAll(() => GlobalRegistrator.register())
 
 afterAll(() => GlobalRegistrator.unregister())
 
-function parse(html: string, words: boolean, animate?: boolean) {
-  const template = document.createElement("template")
-  template.innerHTML = html
-
-  return parseMarkdownNodes(template.content, words, animate)
-}
-
 test("assigns stable paths to elements and individual words", () => {
-  expect(parse('<p class="lead">Hello <strong>streaming</strong> world</p>', true)).toEqual([
+  expect(parseMarkdownNodes('<p class="lead">Hello <strong>streaming</strong> world</p>', true)).toEqual([
     {
       key: "0",
       type: "element",
@@ -38,7 +31,7 @@ test("assigns stable paths to elements and individual words", () => {
 })
 
 test("keeps completed block text compact", () => {
-  expect(parse("<p>Hello world</p>", false)).toEqual([
+  expect(parseMarkdownNodes("<p>Hello world</p>", false)).toEqual([
     {
       key: "0",
       type: "element",
@@ -50,7 +43,7 @@ test("keeps completed block text compact", () => {
 })
 
 test("marks streamed inline code for animation", () => {
-  expect(parse("<p><code>file.ts:29-43</code></p>", true, true)).toEqual([
+  expect(parseMarkdownNodes("<p><code>file.ts:29-43</code></p>", true, true)).toEqual([
     {
       key: "0",
       type: "element",
@@ -76,13 +69,17 @@ test("marks streamed inline code for animation", () => {
 })
 
 test("marks words for animation only when requested", () => {
-  expect(parse("<p>Hello</p>", true).flatMap((node) => (node.type === "element" ? node.children : [node]))[0]).toEqual({
+  expect(
+    parseMarkdownNodes("<p>Hello</p>", true).flatMap((node) => (node.type === "element" ? node.children : [node]))[0],
+  ).toEqual({
     key: "0.0:0",
     type: "word",
     text: "Hello",
   })
   expect(
-    parse("<p>Hello</p>", true, true).flatMap((node) => (node.type === "element" ? node.children : [node]))[0],
+    parseMarkdownNodes("<p>Hello</p>", true, true).flatMap((node) =>
+      node.type === "element" ? node.children : [node],
+    )[0],
   ).toEqual({
     key: "0.0:0",
     type: "word",

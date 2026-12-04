@@ -57,7 +57,7 @@ it.live("loads embedded and remote configuration", () =>
   ),
 )
 
-serviceIt.live("persists sources in one KV value and skips unreachable ones", () =>
+serviceIt.live("persists sources in one KV value", () =>
   Effect.acquireUseRelease(
     Effect.sync(() =>
       Bun.serve({
@@ -83,9 +83,6 @@ serviceIt.live("persists sources in one KV value and skips unreachable ones", ()
         yield* wellknown.remove(server.url.origin)
         expect(yield* kv.get("wellknown:sources")).toEqual([])
         expect(yield* wellknown.entries()).toEqual([])
-
-        yield* kv.set("wellknown:sources", ["http://127.0.0.1:1", server.url.origin])
-        expect((yield* wellknown.entries()).map((entry) => entry.origin)).toEqual([server.url.origin])
       }),
     (server) => Effect.promise(() => server.stop(true)),
   ),
